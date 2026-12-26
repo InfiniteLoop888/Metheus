@@ -197,7 +197,7 @@ object ApiServer {
         sse(out, """{"type":"progress","step":0,"total_steps":${job.steps},"percent":0}""")
         out.flush()
         act.runOnUiThread { act.generate(listOf(job)) }
-        Logs.add("api: job started (model=${job.model}, ${job.w}×${job.h}, ${job.steps} steps)")
+        Logs.add("api: job started (model=${job.model}, ${job.w}×${job.h}, ${job.steps} steps, sampler=${job.sampler ?: "(app)"}, scheduler=${job.scheduler ?: "(app)"}, cfg=${job.cfg ?: "(app)"}, ref=${job.media?.refFile != null}, init=${job.media?.initFile != null})")
 
         val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
         while (System.currentTimeMillis() < deadline) {
@@ -290,9 +290,14 @@ object ApiServer {
                 else -> null
             }
         } else act.loraList(model)
-        // 采样器/调度器（可选）：只对这一张生效（不改 App 里的设置）；turbo8/turbo4 仅 MOSS 有效（其余模型会被校验拒绝）
+        // 采样器/调度器/CFG/负面（可选）：只对这一张生效（不改 App 里的设置）；turbo8/turbo4 仅 MOSS 有效（其余模型会被校验拒绝）
         val reqSampler = req.optString("sampler", "").trim().takeIf { it.isNotEmpty() }
         val reqSched = req.optString("scheduler", "").trim().takeIf { it.isNotEmpty() }
+        val reqCfg = if (req.has("cfg") && !req.isNull("cfg")) {
+            val v = req.optDouble("cfg", 0.0)
+            if (v.isFinite() && v > 0) v.coerceIn(0.1, 50.0).toFloat() else null
+        } else null
+        val reqNegative = if (req.has("negative_prompt") && !req.isNull("negative_prompt")) req.optString("negative_prompt", "") else null
         // 关键词自动展开与界面共用同一套函数（对当前模型系列的全部模板生效）；不设长度上限
         val raw = rawPrompt
         val expanded = act.expandPromptFor(model, raw)
@@ -305,7 +310,8 @@ object ApiServer {
             if (MossGen.encoderDir(root) == null) throw IllegalArgumentException("moss VAE encoder (moss_bundle/vae/fvenc.w) is missing: cannot read the reference picture")
         }
         return MainActivity.Job(expanded, steps, seed, w, h, model, loras, raw = raw,
-            format = req.optString("format", "rgb").trim().lowercase(), sampler = reqSampler, scheduler = reqSched, media = media)
+            format = req.optString("format", "rgb").trim().lowercase(), sampler = reqSampler, scheduler = reqSched,
+            cfg = reqCfg, negative = reqNegative, media = media)
     }
 
     /**

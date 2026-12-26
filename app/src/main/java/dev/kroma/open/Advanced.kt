@@ -125,15 +125,17 @@ object Advanced {
     val DEFAULT = Tuning("er_sde", "simple", 3.0, 1.0, "")
     /** the settings for model [k] ("anima" / "krea" / "moss") */
     fun tuning(k: String): Tuning { val was = kind; kind = k; try { return tuning() } finally { kind = was } }
-    /** one request's own sampling (the local API's script-sent sampler/scheduler): that picture only, nothing is saved */
+    /** one request's own sampling (the local API's script-sent sampler/scheduler/cfg/negative): that picture only, nothing is saved */
     @Volatile var runSampler: String? = null
     @Volatile var runScheduler: String? = null
+    @Volatile var runCfg: Float? = null
+    @Volatile var runNegative: String? = null
 
     /** the model's own settings for [k], whatever the user set */
     fun tuningDefault(k: String): Defaults { val was = kind; kind = k; try { return defaults() } finally { kind = was } }
     /** off: the model's own settings (a fine-tune only draws in the mode, so that is the built-in turbo one) */
-    fun tuning() = if (!on) defaults().let { Tuning(runSampler?.takeIf { v -> v in samplers() } ?: it.sampler, runScheduler?.takeIf { v -> v in schedulers() } ?: it.scheduler, it.shift.toDouble(), it.cfg.toDouble(), "") }
-        else Tuning(runSampler?.takeIf { v -> v in samplers() } ?: sampler, runScheduler?.takeIf { v -> v in schedulers() } ?: scheduler, shift.toDouble(), cfg.toDouble(), negative)
+    fun tuning() = if (!on) defaults().let { Tuning(runSampler?.takeIf { v -> v in samplers() } ?: it.sampler, runScheduler?.takeIf { v -> v in schedulers() } ?: it.scheduler, it.shift.toDouble(), (runCfg ?: it.cfg).toDouble(), runNegative ?: "") }
+        else Tuning(runSampler?.takeIf { v -> v in samplers() } ?: sampler, runScheduler?.takeIf { v -> v in schedulers() } ?: scheduler, shift.toDouble(), (runCfg ?: cfg).toDouble(), runNegative ?: negative)
 
     /**
      * The badge, drawn from the same shapes as the design (an SVG of 66 x 26 units): a slanted dark plate, an accent band down the

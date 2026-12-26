@@ -202,8 +202,9 @@ internal fun MainActivity.generate(jobs: List<Job>) {
                 val seed = seedIn ?: (System.nanoTime() and 0x7FFFFFFFFFFFL)
                 lastSeed = seed; prefs.edit().putLong("last_seed", seed).apply()
                 val tRun = System.currentTimeMillis(); lastTRun = tRun; if (jobs[k].model != "yue") GenStats.start(this@generate)
-                // 这一张自己的采样器/调度器（接口请求带的）：只对这张生效，出图后清掉
+                // 这一张自己的采样器/调度器/CFG/负面（接口请求带的）：只对这张生效，出图后清掉
                 Advanced.runSampler = jobs[k].sampler; Advanced.runScheduler = jobs[k].scheduler
+                Advanced.runCfg = jobs[k].cfg; Advanced.runNegative = jobs[k].negative
                 val mage = mageEdits(jobs[k].model) && imgRefs().isNotEmpty()   // Mage-Flow：编辑指令模式
                 Logs.add("gen ${jobs[k].model} ${w}x$h steps $steps seed $seed (${k + 1}/$count) · weights ${weightFmt(jobs[k].model)} · encoder ${encFmt(jobs[k].model)}" +
                     (Advanced.custom(jobs[k].model).takeIf { Custom.isFineTune(root, jobs[k].model) }?.let { " · fine-tune $it" } ?: "")); stepNow = -1; stepsNow = steps; runLoras = jobs[k].loras
@@ -326,7 +327,7 @@ internal fun MainActivity.generate(jobs: List<Job>) {
             status(tr(R.string.error) + (e.message ?: e.javaClass.simpleName) + tr(R.string.nsettings_send_the_log))
         } finally {
             agKept?.close(); Engine.dropBaked(); Engine.vdecDrop(); Logs.diagEnd(); GenStats.stop(); runPromptRaw = null; runLoras = null
-            Advanced.runSampler = null; Advanced.runScheduler = null
+            Advanced.runSampler = null; Advanced.runScheduler = null; Advanced.runCfg = null; Advanced.runNegative = null
             // a picture asked for over the local API: answered (the picture, or why there is none: stopped, filtered, an error)
             ApiServer.finish(made > 0, null)   // mod: 接口任务在这里收尾
             apiMedia = null
@@ -350,7 +351,7 @@ internal fun MainActivity.makeKlein(root: File, qtok: QwenTok, prompt: String, s
     val fineTune = Custom.isFineTune(root, id)
     // the extended settings (CFG, negative) only when a fine-tune draws: the built-in models are distilled (cfg 1, one pass, no negative)
     val kt = Advanced.KLEIN_TURBO
-    val tune = if (fineTune || Advanced.runSampler != null || Advanced.runScheduler != null) Advanced.tuning(id)
+    val tune = if (fineTune || Advanced.runSampler != null || Advanced.runScheduler != null || Advanced.runCfg != null || Advanced.runNegative != null) Advanced.tuning(id)
         else Advanced.Tuning(kt.sampler, kt.scheduler, kt.shift.toDouble(), kt.cfg.toDouble(), "")
     val x0 = KleinGen(custom ?: File(b, "engine")) { Logs.add(it) }.use { g ->
         val mine = loras.mapNotNull { (n, p) -> File(root, "lora/$id/$n").takeIf { it.isDirectory }?.let { it to p / 100f } }
@@ -539,7 +540,8 @@ internal fun MainActivity.makeMoss(root: File, prompt: String, steps0: Int, seed
     // HaDeS-MOSS-Turbo (the default) or, chosen in extended mode, any shared sampler on the model as released
     // the mode off and the built-in model drawing: its turbo, whatever fine-tune is chosen for the mode (its settings are not this model's)
     val ft = Custom.isFineTune(root, "moss"); val steps = steps0
-    val tune0 = if (!Advanced.on && !ft) Advanced.MOSS_TURBO.let { Advanced.Tuning(it.sampler, it.scheduler, it.shift.toDouble(), it.cfg.toDouble(), "") } else Advanced.tuning("moss")
+    // tuning() keeps the model defaults when the extended mode is off, and still applies the API job's own sampler/scheduler/cfg/negative
+    val tune0 = Advanced.tuning("moss")
     // a fine-tune with a speed-up merged in: the turbo's settings, never its LoRA (a preset or the graph may still ask for it)
     val merged = ft && Custom.merged(root, Advanced.custom("moss"))
     // HaDeS-MOSS-Turbo: its LoRA (moss_bundle/turbo8 or turbo4) and its fixed settings, euler / simple / shift 5 / CFG 1 (no negative)

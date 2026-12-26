@@ -70,7 +70,9 @@ http://127.0.0.1:8081
 | `model` | string | `krea` / `anima` / `moss` / `klein` / `klein9` / `zimage` / `sdxl`；不传用 App 当前模型 |
 | `loras` | array | 可选。`["名"]`（强度 100）或 `[{"name":"名","pct":80}]`；**不传则继承 App 当前加载的 LoRA** |
 | `aspect_ratio` | string | 如 `"9:16"`；App 的七个常用比例用其档位尺寸，其它按长边 1344、16 的倍数换算 |
-| `sampler` / `scheduler` | string | **只对本次生效**（不改 App 设置）。sampler：`turbo8`/`turbo4`（仅 MOSS）、`er_sde`、`euler`、`euler_ancestral`、`dpmpp_2m`、`dpmpp_2m_sde`、`res_multistep`、`uni_pc`；scheduler：`simple`、`karras`、`linear`、`exponential`、`normal`、`sgm_uniform`、`beta`。写错忽略 |
+| `sampler` / `scheduler` | string | **只对本次生效**（不改 App 设置）。sampler：`turbo8`/`turbo4`（仅 MOSS）、`er_sde`、`euler`、`euler_ancestral`、`dpmpp_2m`、`dpmpp_2m_sde`、`res_multistep`、`uni_pc`；scheduler：`simple`、`karras`、`linear`、`exponential`、`normal`、`sgm_uniform`、`beta`。写错忽略。MOSS 选 `turbo4`/`turbo8` 时会加载对应蒸馏 LoRA（固定 euler/simple/shift 5/CFG 1） |
+| `cfg` | number | 可选。只对本次生效的 CFG（0.1–50；不传用 App/模型默认。MOSS turbo 采样器固定 CFG 1，此字段不覆盖） |
+| `negative_prompt` | string | 可选。只对本次生效的负面提示词（CFG > 1 时生效；turbo 采样器无负面） |
 | `resolution_sum` | int | 1024–4096、64 的倍数；App 端会再校验。见下面的「提示词比例识别」 |
 | `format` | string | `"jpeg"` = complete 的 `image` 是 JPEG base64（并带 `"img":"jpeg"`）；不传 = 裸 RGB base64（旧行为） |
 | `init_image` | string | 可选。起始图 PNG/JPEG/WebP 的 base64（也接受 `data:image/...;base64,` 前缀）→ img2img / 局部重绘 / 扩图。支持 img2img 的模型：Krea 2 / Anima / Klein / Klein 9 / MOSS |
