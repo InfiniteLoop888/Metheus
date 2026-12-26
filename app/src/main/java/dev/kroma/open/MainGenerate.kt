@@ -188,6 +188,8 @@ internal fun MainActivity.generate(jobs: List<Job>) {
     for (k in 0 until count) {
                 scoutTake()
                 if (stopRequested) break
+                // API job media (start/reference picture, mask, denoise) for this picture; null for UI jobs
+                apiMedia = jobs[k].media
                 // a picture costs several percent of battery, and a phone charging from a computer's USB port loses
                 // more than it gains: a run of pictures stops itself before the phone does
                 val bat = getSystemService(android.os.BatteryManager::class.java).getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
@@ -327,6 +329,7 @@ internal fun MainActivity.generate(jobs: List<Job>) {
             Advanced.runSampler = null; Advanced.runScheduler = null
             // a picture asked for over the local API: answered (the picture, or why there is none: stopped, filtered, an error)
             ApiServer.finish(made > 0, null)   // mod: 接口任务在这里收尾
+            apiMedia = null
             GenService.stop(this, if (made > 0) tr(if (prefs.getBoolean("auto_save", false)) R.string.picture_s_saved else R.string.picture_s_ready, made) else null)
             runOnUiThread { val then = afterRun; afterRun = null
             if (made > 0 && !stopRequested) { val tt = (System.currentTimeMillis() - lastTRun) / 1000.0; lastFile?.let { f -> if (f.isFile) runCatching { History.tag(f, "total_s", "%.1f".format(tt)) } }; status("图片已生成 · %.1fs".format(tt)); android.widget.Toast.makeText(this, "图片已生成 · %.1fs".format(tt), Toast.LENGTH_SHORT).show(); then?.let { ticker.post { it() } } }
@@ -386,7 +389,7 @@ internal fun MainActivity.makeKlein(root: File, qtok: QwenTok, prompt: String, s
     val mk = imgMask().takeIf { editMode(id) && it.isFile }?.let { android.graphics.BitmapFactory.decodeFile(it.absolutePath) }
     val bmp = if (mk != null)
         android.graphics.BitmapFactory.decodeFile(imgStart().absolutePath)?.let { r -> EditKeep.masked(r, bmp0, mk) { Logs.add(it) }.also { r.recycle() } }.also { mk.recycle() } ?: bmp0
-    else if (editMode(id) && prefs.getBoolean("edit_keep", false) && imgRefs().size == 1)
+    else if (editMode(id) && apiMedia == null && prefs.getBoolean("edit_keep", false) && imgRefs().size == 1)
         android.graphics.BitmapFactory.decodeFile(imgRefs()[0].absolutePath)?.let { r -> EditKeep.onto(r, bmp0) { Logs.add(it) }.also { r.recycle() } } ?: bmp0
     else bmp0
     val meta = org.json.JSONObject().apply {
@@ -731,7 +734,7 @@ internal fun MainActivity.trNote(): String = trText?.let { "\n" + tr(R.string.tr
 /** The content filter between a finished picture and the user. True when the picture was shown and saved as is. */
 internal fun MainActivity.deliver(bmp0: Bitmap, prompt: String, name: String, meta0: String, model: String): Boolean {
     // a start picture cut from a larger one with "put back" on: the result goes back into its place in that picture (Stitch)
-    val usedStart = apiTask == null && model != "yue" && (!noStart(model) || editMode(model)) && imgStart().isFile &&
+    val usedStart = apiMedia == null && apiTask == null && model != "yue" && (!noStart(model) || editMode(model)) && imgStart().isFile &&
         (!editMode(model) || imgRefs().size == 1)
     val stitched = if (usedStart) Stitch.onto(cacheDir, imgStart(), bmp0, imgFit() && !editMode(model) && !model.startsWith("klein")) { Logs.add(it) } else null
     val bmp = stitched ?: bmp0

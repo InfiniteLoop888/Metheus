@@ -10,9 +10,11 @@ import java.io.File
 import kotlin.concurrent.thread
 
 /** MOSS-Image's character reference (SnapRef): its picture, what of it is kept, and how strongly it is followed. Apart from the start image, which can be used with it */
-internal fun MainActivity.refPic() = File(cacheDir, if (apiTask != null) "moss_ref.api_none" else "moss_ref.img")
-internal fun MainActivity.refPaint() = File(cacheDir, if (apiTask != null) "moss_ref_mask.api_none" else "moss_ref_mask.png")
-internal fun MainActivity.refStrength() = prefs.getInt("ref_strength", 100)
+internal fun MainActivity.refPic() = apiMedia?.let { it.refFile ?: File(cacheDir, "api_media_none_ref") }
+    ?: File(cacheDir, if (apiTask != null) "moss_ref.api_none" else "moss_ref.img")
+internal fun MainActivity.refPaint() = apiMedia?.let { it.refMaskFile ?: File(cacheDir, "api_media_none_refmask") }
+    ?: File(cacheDir, if (apiTask != null) "moss_ref_mask.api_none" else "moss_ref_mask.png")
+internal fun MainActivity.refStrength() = apiMedia?.let { (it.refStrengthPct ?: 100).coerceIn(0, 200) } ?: prefs.getInt("ref_strength", 100)
 
 /** the reference's part of the main screen */
 internal fun MainActivity.refBox(): View = LinearLayout(this).apply {

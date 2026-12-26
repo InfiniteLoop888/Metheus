@@ -24,6 +24,10 @@ import java.util.concurrent.TimeUnit
  */
 object ApiServer {
     const val DEFAULT_PORT = 8081
+    /** largest request body accepted (reference/start pictures travel as base64 in the JSON body) */
+    private const val MAX_BODY_BYTES = 32 * 1024 * 1024
+    private const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
+    private const val MAX_REF_IMAGES = 3
     private var server: ServerSocket? = null
     private var runner: Thread? = null
 
@@ -110,7 +114,16 @@ object ApiServer {
                 if (h.isEmpty()) break
                 if (h.startsWith("Content-Length:", ignoreCase = true)) contentLength = h.substringAfter(':').trim().toIntOrNull() ?: 0
             }
-            val body = if (contentLength > 0) readN(input, contentLength) else ByteArray(0)
+            val body = if (contentLength > 0) {
+                if (contentLength > MAX_BODY_BYTES) {
+                    val b = "{\"type\":\"error\",\"message\":\"request too large\"}".toByteArray()
+                    out.write(("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${b.size}\r\nConnection: close\r\n\r\n").toByteArray())
+                    out.write(b)
+                    out.flush()
+                    return
+                }
+                readN(input, contentLength)
+            } else ByteArray(0)
             when {
                 method == "GET" && (path == "/" || path == "/health" || path == "/status") -> sendJson(out, statusJson())
                 method == "GET" && path == "/props" -> sendJson(out, propsJson())
@@ -283,8 +296,96 @@ object ApiServer {
         // 关键词自动展开与界面共用同一套函数（对当前模型系列的全部模板生效）；不设长度上限
         val raw = rawPrompt
         val expanded = act.expandPromptFor(model, raw)
+        // 参考图 / 起始图（base64 JSON 字段）：每张图的媒体按请求自包含，不读写界面缓存里的参考图/起始图
+        val media = parseMedia(act, req, model)
+        // MOSS 参考图需要 App 里已装好 SnapRef 适配器与 VAE 编码器（否则生成时会静默退回纯文生图，这里明确报错）
+        if (model == "moss" && media.refFile != null) {
+            val root = act.models.root
+            if (!SnapRef.present(root)) throw IllegalArgumentException("moss reference (SnapRef) files are not installed: open the app's MOSS reference box once to download them")
+            if (MossGen.encoderDir(root) == null) throw IllegalArgumentException("moss VAE encoder (moss_bundle/vae/fvenc.w) is missing: cannot read the reference picture")
+        }
         return MainActivity.Job(expanded, steps, seed, w, h, model, loras, raw = raw,
-            format = req.optString("format", "rgb").trim().lowercase(), sampler = reqSampler, scheduler = reqSched)
+            format = req.optString("format", "rgb").trim().lowercase(), sampler = reqSampler, scheduler = reqSched, media = media)
+    }
+
+    /**
+     * 本次请求的图片媒体。字段：
+     *  init_image / mask / denoise(0..100) 或 denoise_strength(0..1 或 0..100) / fit → 起始图 img2img / 局部重绘 / 扩图
+     *  reference_image / reference_mask / reference_strength(0..2 或 0..200%) → MOSS 角色参考（SnapRef），其它模型为编辑参考
+     *  reference_images[] → 编辑模型（Klein / Mage-Flow 等）的 1~3 张参考图（MOSS 取第一张作角色参考）
+     */
+    private fun parseMedia(act: MainActivity, req: JSONObject, model: String): JobMedia {
+        val dir = File(act.cacheDir, "api_media")
+        runCatching { dir.listFiles()?.forEach { it.delete() } }
+        val init = decodeImage(act, req.opt("init_image"), dir, "init.img")
+        val mask = if (init != null) decodeImage(act, req.opt("mask"), dir, "mask.png") else null
+        val denoise = when {
+            req.has("denoise") && !req.isNull("denoise") -> req.optInt("denoise", 60).coerceIn(0, 100)
+            req.has("denoise_strength") && !req.isNull("denoise_strength") -> Math.round(strengthValue(req.opt("denoise_strength"), 60.0, 100.0)).toInt().coerceIn(0, 100)
+            else -> null
+        }
+        val fit = if (req.has("fit")) req.optBoolean("fit", false) else null
+        val refStrength: Int? = if (req.has("reference_strength") && !req.isNull("reference_strength")) {
+            Math.round(strengthValue(req.opt("reference_strength"), 100.0, 200.0)).toInt().coerceIn(0, 200)
+        } else null
+        val refs = ArrayList<File>()
+        val arr = req.optJSONArray("reference_images")
+        if (arr != null) {
+            for (i in 0 until minOf(arr.length(), MAX_REF_IMAGES)) {
+                decodeImage(act, arr.opt(i), dir, "ref${i + 1}.img")?.let { refs.add(it) }
+            }
+        }
+        val single = decodeImage(act, req.opt("reference_image"), dir, if (model == "moss" || refs.isEmpty()) "ref_single.img" else "ref_extra.img")
+        var refFile: File? = null
+        var refMaskFile: File? = null
+        var refFiles: List<File> = refs
+        if (model == "moss") {
+            refFile = single ?: refs.firstOrNull()
+            if (refFile != null) refMaskFile = decodeImage(act, req.opt("reference_mask"), dir, "ref_mask.png")
+            refFiles = emptyList()
+        } else if (single != null && refFiles.isEmpty()) {
+            refFiles = listOf(single)
+        }
+        return JobMedia(initFile = init, maskFile = mask, denoisePct = denoise, fit = fit,
+            refFile = refFile, refMaskFile = refMaskFile, refStrengthPct = refStrength ?: if (refFile != null) 100 else null,
+            refFiles = refFiles)
+    }
+
+    /** 强度解析：0..1 的分率（0.6→60%，1.0→100%）或 1 以上的百分数（60→60%，150→150%）；上限 [max] */
+    private fun strengthValue(raw: Any?, fallback: Double, max: Double): Double {
+        val v = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull() ?: return fallback
+            else -> return fallback
+        }
+        if (!v.isFinite() || v < 0) return fallback
+        // 0..2 = 分率（0.6 → 60%，1.0 → 100%，1.5 → 150%）；大于 2 = 百分数（60 → 60%，150 → 150%）
+        val pct = if (v <= 2.0) v * 100.0 else v
+        return pct.coerceIn(0.0, max)
+    }
+
+    /** base64 / data URL 图片 → 本次请求临时文件（不覆盖界面缓存）；解析失败抛 IllegalArgumentException */
+    private fun decodeImage(act: MainActivity, raw: Any?, dir: File, name: String): File? {
+        val s = (raw as? String)?.trim().orEmpty()
+        if (s.isEmpty()) return null
+        if (s.length > MAX_IMAGE_BYTES * 2) throw IllegalArgumentException("$name: image too large")
+        val b64 = if (s.startsWith("data:")) {
+            val idx = s.indexOf("base64,")
+            if (idx < 0) throw IllegalArgumentException("$name: data URL must be base64")
+            s.substring(idx + 7)
+        } else s
+        val clean = b64.replace(Regex("\\s+"), "")
+        if (clean.isEmpty()) throw IllegalArgumentException("$name: empty image data")
+        val bytes = try { android.util.Base64.decode(clean, android.util.Base64.DEFAULT) } catch (e: Exception) { throw IllegalArgumentException("$name: invalid base64") }
+        if (bytes.isEmpty()) throw IllegalArgumentException("$name: empty image")
+        if (bytes.size > MAX_IMAGE_BYTES) throw IllegalArgumentException("$name: image too large (${bytes.size} bytes, max $MAX_IMAGE_BYTES)")
+        val opt = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opt)
+        if (opt.outWidth <= 0 || opt.outHeight <= 0) throw IllegalArgumentException("$name: not a readable image")
+        runCatching { dir.mkdirs() }
+        val f = File(dir, name)
+        f.writeBytes(bytes)
+        return f
     }
 
     /** aspect_ratio "w:h" → (w, h)：App 常用比例直接用 App 自己的档位（sizeOf 已按模型上限处理）；其它按长边 1344、16 的倍数换算 */

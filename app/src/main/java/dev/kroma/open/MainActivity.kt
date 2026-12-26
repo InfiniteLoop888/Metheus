@@ -66,6 +66,8 @@ open class MainActivity : Activity() {
     internal var apiGo: ((LocalApi.Req) -> String?)? = null
     @Volatile internal var apiModel: (() -> String)? = null
     @Volatile internal var apiProps: (() -> org.json.JSONObject)? = null
+    /** the local API job's per-request media (start/reference pictures, mask, denoise); non-null = API job (screen's cached pictures are not used) */
+    @Volatile internal var apiMedia: JobMedia? = null
     @Volatile internal var runLoras: List<Pair<String, Int>>? = null   // the LoRAs of the picture being made (a request's may not be the screen's)
     @Volatile internal var stepsNow = 0
     internal var runPromptRaw: String? = null       // the prompt as typed before keyword expansion (metadata prompt_raw)
@@ -394,9 +396,11 @@ open class MainActivity : Activity() {
         f.outputStream().use { o -> u.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, o) }; u.recycle()
         Logs.add("start image turned upright (EXIF $r)")
     }.onFailure { Logs.add("start image upright: ${it.message}") } }
-    internal fun imgStart() = File(cacheDir, if (apiTask != null) "img_start.api_none" else "img_start.img")   // a picture asked for over the local API: none
+    internal fun imgStart() = apiMedia?.let { it.initFile ?: File(cacheDir, "api_media_none") }
+        ?: File(cacheDir, if (apiTask != null) "img_start.api_none" else "img_start.img")   // a picture asked for over the local API: none
     /** Klein's reference pictures: the start image and up to two more (a multiple pick) */
-    internal fun imgRefs() = if (apiTask != null) emptyList() else listOf(imgStart(), File(cacheDir, "img_ref2.img"), File(cacheDir, "img_ref3.img")).filter { it.isFile }
+    internal fun imgRefs(): List<File> = apiMedia?.let { m -> (if (m.refFiles.isNotEmpty()) m.refFiles else listOfNotNull(m.initFile)).filter { it.isFile } }
+        ?: if (apiTask != null) emptyList() else listOf(imgStart(), File(cacheDir, "img_ref2.img"), File(cacheDir, "img_ref3.img")).filter { it.isFile }
     /** the start picture's button: img2img's start for Krea 2 / Anima, the reference to edit for FLUX.2 Klein (KleinGen.Ref) */
     /** whether [model] (Krea 2, Klein) takes its start pictures as references to edit (up to 3) or one start picture for img2img;
      *  chosen with the chip under the start image. Klein edits by default; Krea 2 edits only with its edit files installed */
@@ -405,7 +409,11 @@ open class MainActivity : Activity() {
     internal fun mageEdits(model: String = loraModel) = !model.startsWith("klein") && editMode(model) && MageGen.present(models.root)
     /** models with no img2img here: their pictures are references for an edit, or not used. No mode chip: it edits while it has a picture picked for it */
     internal fun noStart(model: String = loraModel) = model == "zimage" || model == "sdxl"
-    internal fun editMode(model: String = loraModel) = canEdit(model) && (!noStart(model) || imgStart().isFile) && (onlyEdits(model) || prefs.getString("start_mode_$model", if (model.startsWith("klein")) "edit" else "img2img") == "edit")
+    internal fun editMode(model: String = loraModel): Boolean {
+        // API job: self-contained media decides the mode (reference_images = edit; init_image only = img2img; MOSS uses its own reference + start paths)
+        apiMedia?.let { m -> return m.refFiles.isNotEmpty() && model != "moss" && canEdit(model) }
+        return canEdit(model) && (!noStart(model) || imgStart().isFile) && (onlyEdits(model) || prefs.getString("start_mode_$model", if (model.startsWith("klein")) "edit" else "img2img") == "edit")
+    }
     internal var startModeRow: View? = null
     internal var keepRow: View? = null     // Klein editing: the result whole, or only what changed put onto the reference
     // the button says what a tap does (add, change), not what is there: "none" on a button that turned img2img on read backwards.
@@ -415,12 +423,13 @@ open class MainActivity : Activity() {
             n < 3 -> tr(R.string.reference_add_more).format(n); else -> tr(R.string.reference_pictures_edit_d).format(n) } }
         else if (imgStart().isFile) tr(R.string.start_image_change)
         else tr(R.string.start_image_add)
-    internal fun denoisePct() = prefs.getInt("denoise", 60)
+    internal fun denoisePct() = apiMedia?.let { (it.denoisePct ?: 60).coerceIn(0, 100) } ?: prefs.getInt("denoise", 60)
     internal var maskBtn: Button? = null                // inpaint: the mask painted on the start picture
     internal var refBoxV: View? = null                  // MOSS-Image: a character reference (SnapRef, MainRef.kt)
     internal var fitBtn: View? = null                   // cut the picture to the frame, or fit it in and draw the rest (outpaint)
-    internal fun imgMask() = File(cacheDir, if (apiTask != null) "img_mask.api_none" else "img_mask.png")
-    internal fun imgFit() = prefs.getBoolean("img_fit", false)
+    internal fun imgMask() = apiMedia?.let { it.maskFile ?: File(cacheDir, "api_media_none_mask") }
+        ?: File(cacheDir, if (apiTask != null) "img_mask.api_none" else "img_mask.png")
+    internal fun imgFit() = apiMedia?.let { it.fit == true } ?: prefs.getBoolean("img_fit", false)
     internal var resultRows: List<View> = emptyList()   // the picture's category, Save / Share, x2 / start from it (buttons() hides them with no picture)
     internal var negEt: EditText? = null                // the extended mode's negative prompt box (shows the current model's negative)
     internal var loraModel = "krea"                     // the model the main screen shows, which is whose LoRAs are listed
@@ -1602,7 +1611,7 @@ open class MainActivity : Activity() {
     /** One picture to make. seed null = a random one. */
     data class Job(val prompt: String, val steps: Int, val seed: Long?, val w: Int, val h: Int, val model: String = "krea",
                    val loras: List<Pair<String, Int>> = emptyList(), val raw: String? = null, val format: String = "rgb",
-                   val sampler: String? = null, val scheduler: String? = null)
+                   val sampler: String? = null, val scheduler: String? = null, val media: JobMedia? = null)
 
     internal var loraRefill: (() -> Unit)? = null
     internal var dlRow: android.widget.LinearLayout? = null

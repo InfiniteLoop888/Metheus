@@ -73,8 +73,18 @@ http://127.0.0.1:8081
 | `sampler` / `scheduler` | string | **只对本次生效**（不改 App 设置）。sampler：`turbo8`/`turbo4`（仅 MOSS）、`er_sde`、`euler`、`euler_ancestral`、`dpmpp_2m`、`dpmpp_2m_sde`、`res_multistep`、`uni_pc`；scheduler：`simple`、`karras`、`linear`、`exponential`、`normal`、`sgm_uniform`、`beta`。写错忽略 |
 | `resolution_sum` | int | 1024–4096、64 的倍数；App 端会再校验。见下面的「提示词比例识别」 |
 | `format` | string | `"jpeg"` = complete 的 `image` 是 JPEG base64（并带 `"img":"jpeg"`）；不传 = 裸 RGB base64（旧行为） |
+| `init_image` | string | 可选。起始图 PNG/JPEG/WebP 的 base64（也接受 `data:image/...;base64,` 前缀）→ img2img / 局部重绘 / 扩图。支持 img2img 的模型：Krea 2 / Anima / Klein / Klein 9 / MOSS |
+| `mask` | string | 可选，需同时给 `init_image`。局部重绘蒙版（PNG，白=重画、黑=保留，尺寸可不同于起始图，按同一铺满/适配规则放置） |
+| `denoise` / `denoise_strength` | int / number | 可选。起始图重绘强度：`denoise` 0–100；`denoise_strength` 写 0–1 分率（0.6＝60%）或大于 2 的百分数；不传默认 60 |
+| `fit` | bool | 可选。仅 `init_image`：`true`＝扩图（把起始图缩进本次宽高内，其余区域重画）；默认 `false`（铺满裁切） |
+| `reference_image` | string | 可选。参考图 base64（同 `init_image` 格式）：MOSS 模型＝角色参考（SnapRef，读出角色再画进新场景）；其它可编辑模型（Klein/Mage-Flow 等）＝单张编辑参考图 |
+| `reference_mask` | string | 可选，仅 MOSS 角色参考：PNG 蒙版（白=保留该角色区域、黑=背景忽略保留），按 `reference_image` 同尺寸绘制 |
+| `reference_strength` | number | 可选，仅 MOSS 角色参考：参考强度，0–2 分率（1.0＝100%，App 界面档位 0.5–1.5）或大于 2 的百分数；默认 1.0 |
+| `reference_images` | array | 可选。编辑模型的 1–3 张参考图 base64 数组（Klein / Mage-Flow 等）；MOSS 模型取第一张作角色参考 |
 
 尺寸写法优先级：**提示词里的比例**（需 App 端开关，见下）> `width`+`height` > `aspect_ratio` > `size` > App 当前分辨率。
+
+**媒体字段是请求自包含的**：带 `init_image` / `reference_image` / `reference_images` 的请求只使用请求里的图（写入 `cache/api_media/` 临时文件）；**不会**继承 App 界面上当前选的起始图或参考图，未带这些字段的请求也不会用到界面上的图。`hex_minimal` 同样可以携带参考图字段。单张图解码后上限 12 MB（整请求上限 32 MB）；`reference_image` / `reference_images` 建议先压到 ≤1024 长边 JPEG。
 
 **极简**：只给 `prompt`，其余全部继承 App 当前设置。
 
@@ -96,6 +106,25 @@ curl -N -s -X POST http://127.0.0.1:8081/generate \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"1girl, solo, cherry blossoms"}'
 ```
+
+带参考图（MOSS 角色参考 + 起始图 img2img）的请求片段：
+
+```json
+{
+  "prompt": "1girl, solo, cherry blossoms",
+  "model": "moss",
+  "steps": 8,
+  "reference_image": "data:image/jpeg;base64,/9j/4AAQ...",
+  "reference_strength": 1.0,
+  "reference_mask": "data:image/png;base64,iVBORw0KGgo...",
+  "init_image": "data:image/jpeg;base64,/9j/4AAQ...",
+  "mask": "data:image/png;base64,iVBORw0KGgo...",
+  "denoise_strength": 0.6,
+  "fit": false
+}
+```
+
+只给参考图、不给 `init_image` 时就是「角色参考生成」：App 用 SnapRef 读参考图后再画新图（MOSS 模型；首次调用需已下载 SnapRef 与 MOSS VAE 编码器，否则会返回错误说明）。
 
 ## 4. 响应（SSE）
 
@@ -239,5 +268,6 @@ A local HTTP API for this fork: `http://127.0.0.1:8081` (configurable in Setting
 - `GET /status`, `GET /props`, `GET /last.png`
 - `POST /generate` with JSON `{prompt, steps?, seed?, width?, height?, size?, model?}` → SSE
   (`progress` / `complete` / `error`); only `prompt` is required, everything else falls back to the app's current settings
+- Optional image inputs (base64 or `data:` URL): `init_image` + `mask` + `denoise`/`denoise_strength` + `fit` (img2img / inpaint / outpaint), `reference_image` + `reference_mask` + `reference_strength` (MOSS SnapRef character reference, or one edit reference), `reference_images` (1–3 edit references for Klein/Mage-Flow). Request media is self-contained: the app's on-screen start/reference pictures are neither used nor modified
 - `complete.image` is **raw RGB** (3 bytes per pixel, no alpha), like LocalDream; `/last.png` serves the PNG file
 - One generation at a time; the app must have been opened once and its process must be alive (enable the 1×1 keep-alive window)
