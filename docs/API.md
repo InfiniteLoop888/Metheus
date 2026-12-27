@@ -128,7 +128,7 @@ curl -N -s -X POST http://127.0.0.1:8081/generate \
 }
 ```
 
-只给参考图、不给 `init_image` 时就是「参考图生图」：App 用 SnapRef Moss v4 逐张读取参考图、把各张的 K/V 合并成一份联合参考后再画新图（MOSS 模型；首次调用需已在 App 的 MOSS 参考图框里下载 SnapRef 与 MOSS VAE 编码器，且是 v4 的三 bank（character / style / multi）转换，否则会返回错误说明）。读取结果缓存在 App 缓存目录的 `moss_bundle/snapref/cache/` 下，按图片内容、模型、LoRA 与 bank 命名，同一张图再次使用不再重复读取；每张最多约 1 GB，本次用不到的缓存会在下一次生成时清掉。
+只给参考图、不给 `init_image` 时就是「参考图生图」：App 用 SnapRef Moss v4 逐张读取参考图、把各张的 K/V 合并成一份联合参考后再画新图（MOSS 模型；首次调用需已在 App 的 MOSS 参考图框里下载 SnapRef 与 MOSS VAE 编码器，否则会返回错误说明；只有旧单 bank（character）权重时，`style` / `separate` 请求不再报错，按同一角色权重读取并记日志）。读取结果缓存在 App 缓存目录的 `moss_bundle/snapref/cache/` 下，按图片内容、模型、LoRA 与 bank 命名，同一张图再次使用不再重复读取；每张最多约 1 GB，本次用不到的缓存会在下一次生成时清掉。
 说明：引擎每次只读一套适配器权重（一个 bank）；v4 节点的「Character & Style」「Mix」需要同时做两路独立读取，这里不支持，每张参考图的单独权重与 fidelity 也不支持。
 
 ## 4. 响应（SSE）

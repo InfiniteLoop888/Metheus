@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- **8081 接口缺 SnapRef style/multi bank 不再整批报错**：旧单 bank（character）安装下，小手机发来的 `reference_mode=separate` / `style` 多角色、画风参考请求此前被 `buildJob` 直接拒绝，只回英文「download the multi-reference files」，用户读成参考图没发过来。现改为记日志（`api: reference_mode=… bank missing, read as one character instead`）后继续生成，按界面生成同一口径降级用 char 权重读取本次所有参考图；真缺 SnapRef 适配器或 MOSS VAE 编码器仍明确报错。
+
 - **SnapRef 切换参考模式不再弹窗逼下载**：切换「分别角色 / 只参考画风」时直接切过去；若当前只有旧版单 bank（character）权重，参考框里显示提示和「重新准备参考文件」按钮，出图按同一角色读取（日志/权重行如实显示使用 char 权重），不再每次切换都弹 706 MB 下载框。需要多套权重时的那一次准备：若源 safetensors 已在手机上（上次下载/转换失败留下的）则不再下载，按钮改为「直接转换」。下载转换完成后自动刷新界面，之前选好的模式直接生效。
   - `convertSnapRef` 改为先写暂存目录 `.stage`，三套 bank 全部写完才替换旧文件并最后写 `v2` 标记：转换中途失败或源文件损坏不会再删掉现有可用文件（旧单 bank 仍可继续用）。用真实 SnapRef-Moss-v4 源文件（sha256 校验一致）实测 9 秒完成三套 bank 转换（read 各 589 个文件，draw 66/132/132 MB）。
 

@@ -365,14 +365,15 @@ object ApiServer {
         val expanded = act.expandPromptFor(model, raw)
         // 参考图 / 起始图（base64 JSON 字段）：每张图的媒体按请求自包含，不读写界面缓存里的参考图/起始图
         val media = parseMedia(act, req, model, mediaDir)
-        // MOSS 参考图需要 App 里已装好 SnapRef 适配器（含所选模式所需的 bank）与 VAE 编码器（否则生成时会静默退回纯文生图，这里明确报错）
+        // MOSS 参考图需要 App 里已装好 SnapRef 适配器与 VAE 编码器（否则生成时会静默退回纯文生图，这里明确报错）；
+        // 缺所选模式的 bank 不报错，与界面生成一致：交给 refMode()/SnapRef.bankFor 降级到 char 权重并记日志
         if (model == "moss" && media.mossRefs.isNotEmpty()) {
             val root = act.models.root
             if (!SnapRef.present(root)) throw IllegalArgumentException("moss reference (SnapRef) files are not installed: open the app's MOSS reference box once to download them")
             if (MossGen.encoderDir(root) == null) throw IllegalArgumentException("moss VAE encoder (moss_bundle/vae/fvenc.w) is missing: cannot read the reference picture")
             val mode = media.mossMode ?: "char"
-            if (mode == "style" && !SnapRef.has(root, SnapRef.Bank.STYLE)) throw IllegalArgumentException("reference_mode=style needs the SnapRef style bank: open the app's MOSS reference box once to download the multi-reference files")
-            if (mode == "multi" && media.mossRefs.size > 1 && !SnapRef.has(root, SnapRef.Bank.MULTI)) throw IllegalArgumentException("reference_mode=separate needs the SnapRef multi-character bank: open the app's MOSS reference box once to download the multi-reference files")
+            if (mode == "style" && !SnapRef.has(root, SnapRef.Bank.STYLE)) Logs.add("api: reference_mode=$mode bank missing, read as one character instead")
+            if (mode == "multi" && media.mossRefs.size > 1 && !SnapRef.has(root, SnapRef.Bank.MULTI)) Logs.add("api: reference_mode=$mode bank missing, read as one character instead")
         }
         return MainActivity.Job(expanded, steps, seed, w, h, model, loras, raw = raw,
             format = req.optString("format", "rgb").trim().lowercase(), sampler = reqSampler, scheduler = reqSched,
