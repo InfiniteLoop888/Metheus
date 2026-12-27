@@ -30,6 +30,27 @@ object SnapRef {
     const val MAX_REFS = 4
     /** written last by the conversion: with it, every bank the adapter has is ready */
     const val VERSION_FILE = "v2"
+    /** a conversion's staging folder and the backup of the banks it replaces. Neither is read-cache: [cacheFiles] must not
+     *  delete them, because a conversion may be writing them right now. */
+    const val STAGE = ".stage"
+    const val OLD = ".old"
+    /** written in [OLD] after every old bank is backed up: from then on bank-named files in the adapter's folder are new ones */
+    const val BACKUP_DONE = ".backed"
+    /** written in [OLD] with [BACKUP_DONE]: only while it is here may recovery discard bank-named files as the unfinished
+     *  replacement's. It goes before the first old bank is put back, so a kill mid-restore can never discard restored banks. */
+    const val DISCARD = ".discard"
+    /** written in the adapter's folder after [VERSION_FILE] and before [OLD] is touched: the replacement is committed, so
+     *  [OLD] holds only deletable garbage. Removed last, once [OLD] is completely gone, so a kill is idempotently retried. */
+    const val COMMIT = ".committed"
+    fun version(root: File) = File(dir(root), VERSION_FILE)
+    fun stage(d: File) = File(d, STAGE)
+    fun backup(d: File) = File(d, OLD)
+    fun backupDone(d: File) = File(backup(d), BACKUP_DONE)
+    fun discard(d: File) = File(backup(d), DISCARD)
+    fun committed(d: File) = File(d, COMMIT)
+    /** leftovers of a conversion the system killed: accounted for apart from the adapter, cleaned at a safe point */
+    fun leftovers(d: File) = listOf(stage(d), backup(d), committed(d)).filter { it.exists() }
+    fun isLeftover(f: File) = f.name == STAGE || f.name == OLD || f.name == COMMIT
 
     /** One bank of the adapter: its reading LoRA folder, drawing file and role vector inside [dir] */
     enum class Bank(val id: String, val readDir: String, val drawFile: String, val roleFile: String) {
@@ -53,6 +74,15 @@ object SnapRef {
     fun present(root: File) = draw(root).isFile && roleFile(root).isFile && File(readDir(root), "info.json").isFile
     /** whether this adapter has [bank] (CHAR always when it is present at all) */
     fun has(root: File, bank: Bank) = present(root) && (bank == Bank.CHAR || draw(root, bank).isFile && roleFile(root, bank).isFile && File(readDir(root, bank), "info.json").isFile)
+    /** what the disk really holds: an older single-bank conversion (usable as CHAR), a v4 installation with a bank missing
+     *  (a replacement cut short or a file removed by hand), or the complete adapter. The dialog wording follows this. */
+    enum class Install { NONE, LEGACY, INCOMPLETE, READY }
+    fun install(root: File): Install = when {
+        !present(root) -> Install.NONE
+        !version(root).isFile -> Install.LEGACY
+        Bank.values().any { it != Bank.CHAR && !has(root, it) } -> Install.INCOMPLETE
+        else -> Install.READY
+    }
     /** the bank a mode and a picture count are read with: "same character" (Character) or one picture: CHAR; "multi"/"separate" with two or more and the
      *  multi-person part of the adapter: MULTI; "style": STYLE. A missing bank falls back to CHAR (the caller logs it). */
     fun bankFor(root: File, mode: String, pictures: Int): Bank = when (mode) {
@@ -128,8 +158,10 @@ object SnapRef {
         require(pics.size in 1..MAX_REFS) { "1 to $MAX_REFS reference pictures" }
         require(has(root, bank)) { "the ${bank.id} part of the SnapRef adapter is not installed" }
         cache(root).mkdirs()
-        // an older conversion's cache sits beside cache/ and is never read again (it can be close to a GB)
-        for (n in LEGACY) File(dir(root), n).delete()
+        // an older conversion's cache sits beside cache/ and is never read again (it can be close to a GB).
+        // [free] was read by the caller before these deletes: count what they release, or the first pass reports "not enough storage"
+        var freed = 0L
+        for (n in LEGACY) { val f = File(dir(root), n); val len = f.length(); if (f.delete()) freed += len }
         // in a folder of its own: beside the drawing set it would take that one's place in the engine's LoRA cache
         val rs = LoraSet.write(File(dir(root), ".read_set_${bank.id}.txt"), set + (readDir(root, bank) to 1f))
         val w0 = File(eng, "weights_b0.f16"); val drawF = draw(root, bank); val roleF = roleFile(root, bank)
@@ -146,7 +178,8 @@ object SnapRef {
         // what this pass keeps; anything else in cache/ (other pictures, an earlier join, the old index-named files) goes now,
         // and the room it took is what the new reads can use
         val keep = (kvs + listOfNotNull(mf)).map { it.name }.toSet()
-        var avail = free
+        // re-read the free space after the deletes above ([free] is from before them); JVM unit tests have no StatFs
+        var avail = runCatching { android.os.StatFs(root.absolutePath).availableBytes }.getOrDefault(free + freed)
         c.listFiles()?.forEach { f ->
             if (f.name !in keep) { val len = if (f.isFile) f.length() else 0L; if (f.deleteRecursively()) avail += len }
         }

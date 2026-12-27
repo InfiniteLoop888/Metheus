@@ -66,11 +66,11 @@ internal fun MainActivity.storageCard(): View {
     fun size(f: File): Long = if (f.isFile) f.length() else (f.listFiles() ?: emptyArray()).sumOf { size(it) }
     fun gbs(b: Long) = if (b >= (1L shl 30)) "%.1f GB".format(b / 1073741824.0) else "${b shr 20} MB"
     fun ask(title: String, b: Long, what: () -> Unit) { AlertDialog.Builder(this).setTitle(tr(R.string.delete_from_this_phone, title))
-        .setMessage(gbs(b)).setPositiveButton(tr(R.string.delete)) { _, _ -> what() }.setNegativeButton(tr(R.string.cancel), null).show() }
+        .setMessage(gbs(b)).setPositiveButton(tr(R.string.delete)) { _, _ -> if (!running && !LoraImport.converting) what() }.setNegativeButton(tr(R.string.cancel), null).show() }
     lateinit var fill: () -> Unit
     fun row(label: String, b: Long, onTap: () -> Unit) = TextView(this).apply {
         text = "$label\n${gbs(b)}"; textSize = 14f; setPadding(px(14), px(11), px(14), px(11)); setTextColor(INK); background = ripple(round(FIELD, 12), 12)
-        setOnClickListener { if (!running) onTap() } }
+        setOnClickListener { if (!running && !LoraImport.converting) onTap() } }
     fill = {
         list.removeAllViews(); head.text = tr(R.string.searching)
         thread {
@@ -133,11 +133,13 @@ internal fun MainActivity.storageCard(): View {
             val all = baked + extra(k.id)
             if (all.isNotEmpty()) secs.add(Sec(k.id, tr(R.string.prepared_copies), all)) }
             // MOSS-Image's character reference: the adapter's files and the picture read last, fetched and made again when needed
-            SnapRef.dir(models.root).takeIf { it.isDirectory && size(it) > 0 }?.let { d -> val b = size(d); val cb = SnapRef.cacheFiles(d).sumOf { size(it) }; val n = tr(R.string.moss_ref_storage)
+            SnapRef.dir(models.root).takeIf { it.isDirectory && size(it) > 0 }?.let { d -> val b = size(d); val cb = SnapRef.cacheFiles(d).sumOf { size(it) }
+                val sb = SnapRef.leftovers(d).sumOf { size(it) }   // a conversion's staging/backup: neither adapter nor read cache
+                val n = tr(R.string.moss_ref_storage)
                 val rows = ArrayList<Triple<String, Long, () -> Unit>>()
                 if (cb > 0) rows.add(Triple(tr(R.string.moss_ref_cache), cb, {
                     ask(tr(R.string.moss_ref_cache), cb) { SnapRef.forget(models.root); Logs.add("snapref cache deleted"); fill() } }))
-                if (b - cb > 0) rows.add(Triple(SnapRef.NAME, b - cb, { ask(n, b) { d.deleteRecursively(); Logs.add("snapref deleted"); fill() } }))
+                if (b - cb - sb > 0) rows.add(Triple(SnapRef.NAME, b - cb - sb, { ask(n, b) { d.deleteRecursively(); Logs.add("snapref deleted"); fill() } }))
                 secs.add(Sec("moss", n, rows)) }
             // the pictures kept in the app: those already in the gallery or a file, and those not saved anywhere yet
             val done = Pictures.saved(this); val (savedPics, newPics) = Pictures.all(this).partition { it.name in done }
@@ -152,10 +154,19 @@ internal fun MainActivity.storageCard(): View {
             if (pics.isNotEmpty()) secs.add(Sec("pics", tr(R.string.pictures_in_the_app), pics))
             // only what the app itself left: the .part of a file the model list names, its own download folder, conversions it marked
             val parts = models.offered().flatMap { p -> models.filesOf(p.id, chip!!) }.map { File(models.root, it.path + ".part") }.filter { it.isFile }.distinct()
-            val left = listOfNotNull(File(Custom.root(models.root), ".download").takeIf { it.isDirectory }) + parts + Custom.unfinished(models.root)
+            // a killed conversion's .stage/.old/.committed, and one in flight's too: never into cacheFiles (a live
+            // conversion reads them), but their bytes must not disappear from the card while the conversion writes them
+            val stale = SnapRef.leftovers(SnapRef.dir(models.root))
+            // listing those bytes is honest; deleting them is only safe once the conversion is over
+            val clearable = if (LoraImport.converting) emptyList<File>() else stale
+            val left = listOfNotNull(File(Custom.root(models.root), ".download").takeIf { it.isDirectory }) + parts + Custom.unfinished(models.root) + stale
             val lb = left.sumOf { StreamModel.taken(it) }        // a model converted while it came down leaves a file with holes
             if (lb > 0) secs.add(Sec("left", tr(R.string.unfinished_downloads_and_conversions),
-                listOf(Triple(tr(R.string.d_items).format(left.size), lb, { ask(tr(R.string.unfinished_files), lb) { left.forEach { it.deleteRecursively() }; Logs.add("unfinished deleted"); fill() } }))))
+                listOf(Triple(tr(R.string.d_items).format(left.size), lb, { ask(tr(R.string.unfinished_files), lb) {
+                    left.forEach { if (!SnapRef.isLeftover(it)) it.deleteRecursively() }
+                    if (!LoraImport.converting) runCatching { LoraImport.recoverSnapRef(SnapRef.dir(models.root)) }
+                        .onFailure { Logs.add("snapref: recovery failed: ${it.message}"); status(tr(R.string.failed) + (it.message ?: "")) }
+                    Logs.add("unfinished deleted: ${clearable.size} snapref leftovers"); fill() } }))))
             val free = android.os.StatFs(models.root.absolutePath).availableBytes
             runOnUiThread {
                 head.text = tr(R.string.free_on_this_phone_s).format(gbs(free)) +

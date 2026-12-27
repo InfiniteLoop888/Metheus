@@ -504,6 +504,9 @@ open class MainActivity : Activity() {
         // files/ 从备份恢复进新装 App：模型文件在，但记录「保留哪些包」的 prefs 在应用内部目录里、不在 files/ 里，生成会报没模型。
         // 启动时把盘上文件齐全的包重新记回 chosen（只认当前默认格式/版本对得上的包）；用户已经选过包时不动
         runCatching { Chip.detect()?.let { models.adoptOnDisk(it) } }.onFailure { Logs.add("models: adopt failed: ${it.message}") }
+        // a SnapRef conversion killed by the system leaves .stage and the .old backup of the banks it was replacing;
+        // a fresh start has no conversion in flight, so this is the safe point to put the old adapter back and clear the stage
+        runCatching { LoraImport.recoverSnapRef(SnapRef.dir(models.root)) }.onFailure { Logs.add("snapref: recovery failed: ${it.message}") }
         Logs.add("启动：基础初始化 ${android.os.SystemClock.uptimeMillis() - t0} ms")
         LoraBrowse.apiKey = prefs.getString("civitai_key", null)
         // debug builds only: a files/no_filter marker turns the prompt and picture checks off
@@ -1385,6 +1388,7 @@ open class MainActivity : Activity() {
                 addView(goBtn, LinearLayout.LayoutParams(0, px(44), 3f))
                 goBtn.minimumHeight = 0; goBtn.includeFontPadding = false; goBtn.setPadding(px(6), 0, px(6), 0) }) }
         if (nodeScreen) goRow = null; showDownloadRow()      // the new foot bar's rows as the download stands
+        if (LoraImport.converting) goRow?.visibility = View.GONE   // a conversion is not a download: keep Generate out of the way
         // 图片操作三行：沉底（固定屏幕底部，紧凑版）或传统（跟在图片后面的内容流里）——由设置 pic_dock 决定
         val docked = prefs.getBoolean("pic_dock", true)
         if (docked) {

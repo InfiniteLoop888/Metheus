@@ -118,6 +118,16 @@ object LoraImport {
     /** the conversion's progress, 0..0.99, by the share of the file read so far (a tensor read twice may count twice: held under
      *  the end); null when nobody is watching */
     @Volatile var progress: ((Float) -> Unit)? = null
+    /** one SnapRef conversion at a time: it owns .stage, .old and [progress], all of them shared with the screen.
+     *  [DlCtl] is IDLE during a conversion, so its RUNNING guard cannot keep a second conversion out. */
+    private val conversion = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** the whole prepare -> convert -> finish lifecycle (SHA-256, recovery, conversion, status): one busy source with
+     *  [conversion], so a route() rebuild cannot hand buttons back while the file is being checked. */
+    private val preparing = java.util.concurrent.atomic.AtomicBoolean(false)
+    val converting get() = conversion.get() || preparing.get()
+    /** claimed before the work starts; the loser returns without a finally that could free the winner's busy state */
+    fun beginSnapRefWork() = preparing.compareAndSet(false, true)
+    fun endSnapRefWork() = preparing.set(false)
 
     /** The tensors of a safetensors file by name, read one at a time. */
     private class Reader(val raf: RandomAccessFile) {
@@ -870,11 +880,16 @@ object LoraImport {
      *   character: the first character_rank ranks of read./draw. under character.lam (v3: all of them under lam) -> read/, snapref_draw.bin, role.f32;
      *   style (v4): all ranks of read./draw. under lam -> read_style/, snapref_draw_style.bin, role_style.f32;
      *   separate characters (v4): the multi.read./multi.draw. part at its own rank, multi.lam and multi.role -> read_multi/, snapref_draw_multi.bin, role_multi.f32.
-     * Everything is written into a staging folder first and moved into place only when all banks are done; SnapRef.VERSION_FILE
-     * is written last. A failed conversion therefore leaves the files that were there before (an older single-bank conversion
-     * stays usable as the character bank, which is all SnapRef.present asks for).
+     * Everything is written into a staging folder first and moved into place only when all banks are done; the old banks are
+     * backed up, not deleted, and SnapRef.VERSION_FILE is written last. A failed conversion rolls the old adapter back (an
+     * older single-bank conversion stays usable as the character bank, which is all SnapRef.present asks for); a conversion
+     * killed by the system is recovered by [recoverSnapRef] at a safe point. One conversion at a time (see [converting]).
      */
-    fun convertSnapRef(src: File, dir: File) = RandomAccessFile(src, "r").use { raf ->
+    fun convertSnapRef(src: File, dir: File) {
+        require(conversion.compareAndSet(false, true)) { "a SnapRef conversion is already running" }
+        try { convertSnapRefNow(src, dir) } finally { conversion.set(false) }
+    }
+    private fun convertSnapRefNow(src: File, dir: File) = RandomAccessFile(src, "r").use { raf ->
         val rd = Reader(raf); val ts = rd.ts; val nb = 42; val d = 3072; val h = 24
         val about = rd.meta?.optString("snapref")?.takeIf { it.isNotEmpty() }?.let { JSONObject(it) } ?: error(UNSUPPORTED)
         require(about.optString("format") == "snapref-moss/1" && about.optString("wiring", "TA") == "TA") { UNSUPPORTED }
@@ -889,7 +904,7 @@ object LoraImport {
         fun up(x: FloatArray, a: Int, z: Int, full: Int) = if (a == 0 && z == full) x else FloatArray(x.size / full * (z - a)) { x[it / (z - a) * full + a + it % (z - a)] }
 
         // written into a staging folder: files that work now stay until every bank is complete, and the old ones are replaced only then
-        val stage = File(dir, ".stage").apply { deleteRecursively(); mkdirs() }
+        val stage = SnapRef.stage(dir).apply { deleteRecursively(); mkdirs() }
         try {
             val banks = SnapRef.Bank.values()
             for (k in banks) File(stage, k.readDir).mkdirs()
@@ -934,13 +949,74 @@ object LoraImport {
             drawing(File(stage, SnapRef.Bank.CHAR.drawFile), "draw", cr, scale, if (two) "character.lam" else "lam", rank)
             if (two) drawing(File(stage, SnapRef.Bank.STYLE.drawFile), "draw", rank, scale, "lam")
             if (multi) drawing(File(stage, SnapRef.Bank.MULTI.drawFile), "multi.draw", mRank, mScale, "multi.lam")
-            // every bank is complete: take the old ones out, move the new ones in, and write the marker last
-            SnapRef.forgetDir(dir)          // reads of an older conversion no longer match
-            File(dir, SnapRef.VERSION_FILE).delete()
-            for (k in banks) { File(dir, k.drawFile).delete(); File(dir, k.roleFile).delete(); File(dir, k.readDir).deleteRecursively() }
-            for (f in stage.listFiles().orEmpty()) if (!f.renameTo(File(dir, f.name))) error("could not move ${f.name} into place")
-            File(dir, SnapRef.VERSION_FILE).writeText("2")
+            // every bank is complete: back the old adapter up, move all the new files in, write the commit marker last.
+            // [SnapRef.DISCARD] says bank-named files in dir are the unfinished replacement's; [SnapRef.COMMIT] says they
+            // are committed and the backup can only be deleted. Both live on disk, so a kill anywhere stays recoverable.
+            val entries = stage.listFiles().orEmpty().toList()
+            val old = SnapRef.backup(dir)
+            require(!old.exists()) { "a SnapRef replacement is waiting to be recovered" }
+            old.mkdirs()
+            val backed = ArrayList<File>(); val moved = ArrayList<File>()
+            try {
+                // the old marker leaves dir first: from [SnapRef.DISCARD] on, bank files in dir are the replacement's
+                val oldNames = listOf(SnapRef.VERSION_FILE) + banks.flatMap { listOf(it.drawFile, it.roleFile, it.readDir) }
+                for (n in oldNames) { val f = File(dir, n); if (!f.exists()) continue
+                    if (!f.renameTo(File(old, n))) error("could not back up $n"); backed.add(File(old, n)) }
+                SnapRef.backupDone(dir).writeText("1")   // every old bank is in .old
+                SnapRef.discard(dir).writeText("1")      // the discard phase may start, and only once
+                for (f in entries) { val to = File(dir, f.name)
+                    if (!f.renameTo(to)) error("could not move ${f.name} into place"); moved.add(to) }
+                SnapRef.forgetDir(dir)          // reads of an older conversion no longer match
+                File(dir, SnapRef.VERSION_FILE).writeText("2")
+                SnapRef.committed(dir).writeText("1")   // committed: from here on the backup is garbage, never a restore
+                discardBackup(dir)
+            } catch (e: Throwable) {
+                if (!SnapRef.committed(dir).isFile) {
+                    for (f in moved) if (f.exists() && !f.deleteRecursively()) e.addSuppressed(IllegalStateException("could not remove ${f.name}"))
+                    runCatching { restoreBackup(dir) }.onFailure { e.addSuppressed(it) }
+                    for (f in backed) if (!File(dir, f.name).exists()) e.addSuppressed(IllegalStateException("could not restore ${f.name}"))
+                }
+                throw e
+            }
         } finally { stage.deleteRecursively() }
+    }
+
+    /** Committed: [SnapRef.COMMIT] was written before [SnapRef.OLD] was touched, so every file left there is garbage.
+     *  Every deletion is checked and the marker goes last, so a kill while deleting leaves a state that retries this. */
+    private fun discardBackup(dir: File) {
+        val old = SnapRef.backup(dir)
+        for (f in old.listFiles().orEmpty()) if (!f.deleteRecursively()) error("could not delete ${f.name} from ${SnapRef.OLD}")
+        if (old.isDirectory && !old.delete()) error("could not delete ${SnapRef.OLD}")
+        if (!SnapRef.committed(dir).delete()) error("could not clear ${SnapRef.COMMIT}")
+    }
+
+    /** Not committed: put the old adapter back whole. [SnapRef.DISCARD] marks the only phase where bank files in dir may
+     *  be the replacement's; it goes before the first restore, so a kill mid-restore never discards banks already put
+     *  back. Whatever is still in [SnapRef.OLD] stays until the next safe point. */
+    private fun restoreBackup(dir: File) {
+        val old = SnapRef.backup(dir)
+        if (!old.isDirectory) return
+        if (SnapRef.discard(dir).isFile) {
+            val names = listOf(SnapRef.VERSION_FILE) + SnapRef.Bank.values().flatMap { listOf(it.drawFile, it.roleFile, it.readDir) }
+            for (n in names) { val f = File(dir, n); if (f.exists() && !f.deleteRecursively()) error("could not remove $n") }
+            if (!SnapRef.discard(dir).delete()) error("could not clear ${SnapRef.DISCARD}")
+        }
+        if (SnapRef.backupDone(dir).isFile && !SnapRef.backupDone(dir).delete()) error("could not clear ${SnapRef.BACKUP_DONE}")
+        for (f in old.listFiles().orEmpty()) {
+            val to = File(dir, f.name)
+            if (to.exists() && !to.deleteRecursively()) error("could not restore ${f.name}")
+            if (!f.renameTo(to)) error("could not restore ${f.name}")
+        }
+        if (!old.delete()) error("could not delete ${SnapRef.OLD}")
+    }
+
+    /** A killed conversion leaves [SnapRef.STAGE], [SnapRef.OLD] and maybe [SnapRef.COMMIT]. Called on a fresh start,
+     *  before the next conversion and by the storage page, never while [conversion]: the commit marker says the new
+     *  adapter won, everything else is an unfinished replacement whose old adapter goes back whole. */
+    fun recoverSnapRef(dir: File) {
+        if (conversion.get()) return
+        if (SnapRef.committed(dir).isFile) discardBackup(dir) else restoreBackup(dir)
+        SnapRef.stage(dir).deleteRecursively()
     }
 
     // ---------------------------------------------------------------- Z-Image Turbo

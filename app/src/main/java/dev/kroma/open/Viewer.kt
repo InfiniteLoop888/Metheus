@@ -172,12 +172,16 @@ internal class InfoPane(ctx: Context, private val zoom: View, private val info: 
     private companion object { const val LINES = 6 }     // place, model, size and steps, seed, time, battery
 }
 
-/** The reference the picture was drawn with: a MOSS SnapRef reference (adapter, mode, count, strength) or the edit feature's reference count */
+/** The reference the picture was drawn with: a MOSS SnapRef reference (adapter, bank read with, count, strength) or the edit feature's reference count */
 internal fun referenceInfo(m: org.json.JSONObject): String? {
     m.optString("reference").takeIf { it.isNotEmpty() }?.let { name ->
         val count = m.optInt("reference_count", 1)
         val pct = Math.round(m.optDouble("reference_strength", 1.0) * 100).toInt()
-        return tr(R.string.info_reference, name, tr(modeName(m.optString("reference_mode"))), count, pct)
+        // reference_mode is the mode asked for; reference_bank is the bank actually read with (a missing v4 bank falls back to char,
+        // and separate characters with one picture reads char too): name the bank used, in the reference box's and the log's wording.
+        // Pictures made before that key was written keep their old line.
+        val used = m.optString("reference_bank").ifEmpty { m.optString("reference_mode") }
+        return tr(R.string.info_reference, name, tr(modeName(used)), count, pct)
     }
     val edit = m.optInt("references", 0)
     return if (edit > 0) tr(R.string.info_references_d, edit) else null

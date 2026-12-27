@@ -346,6 +346,7 @@ internal fun MainActivity.generate(jobs: List<Job>) {
 /** One FLUX.2 Klein picture (the built-in models are distilled to 4 steps, one pass; a fine-tune's CFG and negative from the extended settings). True when it was saved. */
 internal fun MainActivity.makeKlein(root: File, qtok: QwenTok, prompt: String, steps0: Int, seed: Long, w: Int, h: Int, k: Int, count: Int, tRun: Long, loras: List<Pair<String, Int>> = emptyList(), id: String = "klein"): Boolean {
     val b = File(root, if (id == "klein9") "klein9_bundle" else "klein_bundle"); val gh = h / 16; val gw = w / 16; val steps = steps0; var t1 = 0L; var d1 = -1
+    var editRefs = 0       // the reference pictures actually encoded for this edit (Mage-Flow writes the same count)
     val vae = File(b, "vae").takeIf { it.isDirectory } ?: File(root, "moss_bundle/vae")
     runOnUiThread { bar.progress = 0; bar.isIndeterminate = true }
     status(tr(R.string.preparing))
@@ -371,6 +372,7 @@ internal fun MainActivity.makeKlein(root: File, qtok: QwenTok, prompt: String, s
         val edit = editMode(id); val files = imgRefs()
         if (files.isNotEmpty()) status(tr(if (edit) R.string.reading_the_reference_pictures else R.string.reading_the_start_image))
         val refs = if (!edit) emptyList() else files.mapNotNull { f -> android.graphics.BitmapFactory.decodeFile(f.absolutePath)?.let { bm -> KleinGen.encodeRef(bm, vae, area = 1024 * 1024 / files.size, log = { Logs.add(it) }) } }
+        if (edit) editRefs = refs.size
         val init = if (edit) null else files.firstOrNull()?.let { f -> android.graphics.BitmapFactory.decodeFile(f.absolutePath)?.let { bm -> KleinGen.encodeStart(bm, vae, w, h) { Logs.add(it) }.also { bm.recycle() } } }
         val dn = denoisePct(); val from = if (init == null) 0 else Math.round(steps * (100 - dn) / 100f).coerceIn(0, steps - 1)
         if (init != null) Logs.add("img2img: change $dn%, from step ${from + 1}/$steps")
@@ -400,6 +402,7 @@ internal fun MainActivity.makeKlein(root: File, qtok: QwenTok, prompt: String, s
         put("model", modelName(chip!!, id, weightFmt(id))); put("app", "Metheus-Qing"); put("ai_generated", true)
         put("prompt", prompt); put("seed", seed); put("steps", steps); put("width", w); put("height", h)
         if (tune.usesCfg) { put("cfg", tune.cfg); if (tune.negative.isNotEmpty()) put("negative", tune.negative) }
+        if (editRefs > 0) put("references", editRefs)
         if (fineTune) Advanced.custom(id).takeIf { it.isNotEmpty() }?.let { put("finetune", it) }
     }.toString()
     if (!deliver(bmp, prompt, "kroma_$seed", meta, id)) return false
@@ -538,6 +541,7 @@ internal fun MainActivity.makeMoss(root: File, prompt: String, steps0: Int, seed
     status(tr(R.string.preparing))
     // a start picture needs the VAE's encoder, which MOSS-Image's first downloads came without
     val enc = MossGen.encoderDir(root); val dn = denoisePct(); var started = false; var refUsed = 0
+    var refBank: SnapRef.Bank? = null       // the bank this pass really reads with (a missing v4 bank falls back to CHAR)
     val refP = refPics(root) ?: run { status(tr(R.string.moss_ref_need_files)); return false }
     if ((imgStart().isFile || refP.isNotEmpty()) && enc == null) { Logs.add("img2img: no encoder (moss_bundle/vae/fvenc.w)"); status(tr(R.string.moss_needs_encoder)); return false }
     // HaDeS-MOSS-Turbo (the default) or, chosen in extended mode, any shared sampler on the model as released
@@ -583,6 +587,7 @@ internal fun MainActivity.makeMoss(root: File, prompt: String, steps0: Int, seed
         if (refP.isNotEmpty() && refStrength() <= 0) Logs.add("reference: strength 0, drawn without it")
         if (refP.isNotEmpty() && refStrength() > 0) {
             val mode = refMode(); val bank = SnapRef.bankFor(root, mode, refP.size)
+            refBank = bank
             if (mode == "multi" && refP.size > 1 && bank != SnapRef.Bank.MULTI) Logs.add("reference: separate characters needs the multi-person bank of the adapter; read as one character instead")
             if (mode == "style" && bank != SnapRef.Bank.STYLE) Logs.add("reference: style needs the style bank of the adapter; read as one character instead")
             refUsed = refStrength(); g.refStrength = refUsed / 100f
@@ -618,7 +623,8 @@ internal fun MainActivity.makeMoss(root: File, prompt: String, steps0: Int, seed
         put("sampler", tune.sampler); put("scheduler", tune.scheduler)
         if (turbo) put("turbo", turboDir.name)   // turbo4 / turbo8：HaDeS 蒸馏对
         if (started) put("denoise", dn / 100.0)
-        if (refP.isNotEmpty() && refUsed > 0) { put("reference", SnapRef.NAME); put("reference_mode", refMode()); put("reference_count", refP.size); put("reference_strength", refUsed / 100.0) }
+        // reference_mode is the mode asked for; reference_bank is the bank actually read with (the log's "bank <id>")
+        if (refP.isNotEmpty() && refUsed > 0) { put("reference", SnapRef.NAME); put("reference_mode", refMode()); put("reference_count", refP.size); put("reference_strength", refUsed / 100.0); refBank?.let { put("reference_bank", it.id) } }
         Advanced.custom("moss").takeIf { Custom.isFineTune(root, "moss") }?.let { put("finetune", it) }
     }.toString()
     if (!deliver(bmp, prompt, "kroma_$seed", meta, "moss")) return false

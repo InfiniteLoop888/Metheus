@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -43,6 +44,15 @@ internal fun MainActivity.refMode(): String = apiMedia?.let { it.mossMode ?: "ch
 private fun MainActivity.apiRefMode() = apiMedia?.mossMode ?: "char"
 internal fun MainActivity.refStrength() = apiMedia?.let { (it.refStrengthPct ?: 100).coerceIn(0, 200) } ?: prefs.getInt("ref_strength", 100)
 
+/** the reference's own buttons carry the in-flight state: [DlCtl] is IDLE while a conversion runs */
+private fun MainActivity.refButton(s: String, act: () -> Unit) = button(s) { if (!running && !LoraImport.converting) act() }.apply { isEnabled = !LoraImport.converting }
+/** hold the screen's controls during a conversion and give them back at its end ([showDownloadRow] only knows about downloads) */
+private fun MainActivity.refBusy(on: Boolean) = runOnUiThread {
+    goRow?.visibility = if (on || DlCtl.state == DlCtl.RUNNING) View.GONE else View.VISIBLE
+    fun walk(v: View) { if (v is Button || v.isClickable) v.isEnabled = !on; if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i)) }
+    refBoxV?.let { walk(it) }
+}
+
 internal fun modeName(mode: String) = when (mode) { "multi" -> R.string.moss_ref_mode_multi; "style" -> R.string.moss_ref_mode_style; else -> R.string.moss_ref_mode_char }
 private fun modeHint(mode: String) = when (mode) { "multi" -> R.string.moss_ref_mode_multi_hint; "style" -> R.string.moss_ref_mode_style_hint; else -> R.string.moss_ref_mode_char_hint }
 
@@ -54,12 +64,11 @@ internal fun MainActivity.refBox(): View = LinearLayout(this).apply {
     val items = refItems()
     if (ui) {
         val free = (0 until REF_MAX).count { !refSlotFile(it).isFile }
-        if (free > 0) add(button(tr(if (items.isEmpty()) R.string.moss_ref_add else R.string.moss_ref_add_more, items.size, REF_MAX)) {
-            if (running) return@button
+        if (free > 0) add(refButton(tr(if (items.isEmpty()) R.string.moss_ref_add else R.string.moss_ref_add_more, items.size, REF_MAX)) {
             if (!SnapRef.present(models.root)) refAskFiles() else offerFiles("MOSS-Image", mossEncoder()) { pickPictures(free, PICK_MOSS_REF) } })
     } else if (items.isNotEmpty()) add(note(tr(R.string.moss_ref_api_note, items.size, tr(modeName(apiRefMode())))))
     if (items.isEmpty()) return@apply
-    if (ui && !SnapRef.present(models.root)) { add(button(tr(R.string.moss_ref_prepare)) { if (!running) refAskFiles() }); return@apply }
+    if (ui && !SnapRef.present(models.root)) { add(refButton(tr(R.string.moss_ref_prepare)) { refAskFiles() }); return@apply }
     val mode = if (ui) refMode() else apiRefMode()
     if (ui) {
         val (modeRow, _) = dropdown(tr(R.string.moss_ref_mode), REF_MODES.map { tr(modeName(it)) }, REF_MODES.indexOf(refMode()).coerceAtLeast(0), REF_MODES.map { tr(modeHint(it)) }) { i ->
@@ -90,8 +99,9 @@ internal fun MainActivity.refBox(): View = LinearLayout(this).apply {
         // the mode needs a v4 bank that is not installed (an older single-bank conversion has only the character one): say so here
         val needBank = if (mode == "style") SnapRef.Bank.STYLE else if (mode == "multi" && items.size > 1) SnapRef.Bank.MULTI else null
         if (needBank != null && bank != needBank) {
-            add(note(tr(R.string.moss_ref_missing_bank, tr(modeName(mode)))))
-            add(button(tr(R.string.moss_ref_prepare)) { if (!running) refAskFiles() })
+            add(note(tr(if (SnapRef.install(models.root) == SnapRef.Install.INCOMPLETE) R.string.moss_ref_missing_bank_v4
+                else R.string.moss_ref_missing_bank, tr(modeName(mode)))))
+            add(refButton(tr(R.string.moss_ref_prepare)) { refAskFiles() })
         }
         val steps = listOf(25, 50, 75, 100, 125, 150, 175, 200).let { if (refStrength() in it) it else (it + refStrength()).sorted() }
         add(dropdown(tr(R.string.moss_ref_strength), steps.map { strengthOf(it) }, steps.indexOf(refStrength()).coerceAtLeast(0)) { if (!running) prefs.edit().putInt("ref_strength", steps[it]).apply() }.first)
@@ -121,22 +131,29 @@ private fun MainActivity.mossEncoder(): List<Models.Item> =
  *  conversion is here, say that this one download adds the style and separate-character banks; when the source file is already on
  *  the phone (an interrupted attempt left it), nothing is downloaded, it is converted as it is. */
 private fun MainActivity.refAskFiles() {
+    if (LoraImport.converting) return
     val enc = ((mossEncoder().sumOf { it.size } + 999_999) / 1_000_000).toInt()
     val haveSrc = File(SnapRef.dir(models.root), SnapRef.FILE).isFile
-    val upgrade = SnapRef.present(models.root)
+    val state = SnapRef.install(models.root)
     val msg = when {
         haveSrc -> tr(R.string.moss_ref_convert_note) + "\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache_note)
-        upgrade -> tr(R.string.moss_ref_upgrade, SnapRef.MB) + "\n" + tr(R.string.moss_ref_cache_note)
+        state == SnapRef.Install.INCOMPLETE -> tr(R.string.moss_ref_repair, SnapRef.MB) + "\n" + tr(R.string.moss_ref_cache_note)
+        state == SnapRef.Install.LEGACY -> tr(R.string.moss_ref_upgrade, SnapRef.MB) + "\n" + tr(R.string.moss_ref_cache_note)
         else -> tr(R.string.moss_ref_about, SnapRef.MB) + "\n\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache_note)
     } + if (enc > 0) "\n\n+ MOSS-Image VAE encoder: $enc MB" else ""
+    val ok = when {
+        haveSrc -> tr(R.string.moss_ref_convert)
+        state == SnapRef.Install.INCOMPLETE -> tr(R.string.moss_ref_prepare)
+        else -> tr(R.string.download, "${SnapRef.MB + enc} MB")
+    }
     AlertDialog.Builder(this).setTitle(tr(R.string.moss_ref_storage)).setMessage(msg)
-        .setPositiveButton(if (haveSrc) tr(R.string.moss_ref_convert) else tr(R.string.download, "${SnapRef.MB + enc} MB")) { _, _ -> refDownload() }
+        .setPositiveButton(ok) { _, _ -> refDownload() }
         .setNegativeButton(tr(R.string.cancel), null).show()
 }
 
 /** the adapter from its makers' repository, checked and turned into the engine's files; Pause and Cancel as for a LoRA ([DlCtl]) */
 internal fun MainActivity.refDownload() {
-    if (DlCtl.state == DlCtl.RUNNING) return
+    if (DlCtl.state == DlCtl.RUNNING || LoraImport.converting || !LoraImport.beginSnapRefWork()) return
     val dir = SnapRef.dir(models.root).apply { mkdirs() }; val src = File(dir, SnapRef.FILE)
     DlCtl.begin(File(dir, SnapRef.FILE + ".part")) { refDownload() }; showDownloadRow()
     thread {
@@ -150,10 +167,12 @@ internal fun MainActivity.refDownload() {
                     src, { DlCtl.stop }, resume = true) { got, total -> status(tr(R.string.lora_downloading, got shr 20, maxOf(total, SnapRef.MB.toLong() shl 20) shr 20)) }
             } catch (e: Throwable) { DlCtl.end(DlCtl.stop); showDownloadRow(); throw e }
             DlCtl.end(false); showDownloadRow()
+            refBusy(true)                 // not a download: busy from the SHA check through recovery, conversion and cleanup
             status(tr(R.string.moss_ref_converting, 0))
             val md = java.security.MessageDigest.getInstance("SHA-256"); src.inputStream().use { i -> val b = ByteArray(1 shl 20); while (true) { val n = i.read(b); if (n < 0) break; md.update(b, 0, n) } }
             if (md.digest().joinToString("") { "%02x".format(it) } != SnapRef.SHA) { src.delete(); error(tr(R.string.moss_ref_damaged)) }
             val t0 = System.currentTimeMillis()
+            LoraImport.recoverSnapRef(dir)       // leftovers of an attempt killed by the system, before this one takes .stage
             LoraImport.progress = { p -> status(tr(R.string.moss_ref_converting, (p * 100).toInt())) }
             LoraImport.convertSnapRef(src, dir); src.delete()
             Logs.add("snapref: files ready · ${(System.currentTimeMillis() - t0) / 1000.0}s"); status(tr(R.string.moss_ref_ready))
@@ -162,7 +181,7 @@ internal fun MainActivity.refDownload() {
             val note = DlCtl.takeNote()
             if (note == null) Logs.add("snapref: ${e.message}")
             status(if (note != null) tr(note) else tr(R.string.failed) + (e.message ?: e.javaClass.simpleName))
-        } finally { LoraImport.progress = null }
+        } finally { LoraImport.progress = null; LoraImport.endSnapRefWork(); refBusy(false) }
     }
 }
 

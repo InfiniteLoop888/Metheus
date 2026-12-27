@@ -546,7 +546,9 @@
     <string name="moss_ref_prepare">"Prepare the reference files again (v4, several references)"</string>
     <string name="moss_ref_need_files">"The reference files are not installed: open the reference box and prepare them again."</string>
     <string name="moss_ref_missing_bank">"Only the one-character (character) bank is installed: %1$s will be read as one character. Prepare the v4 three-bank files to read it in this mode."</string>
+    <string name="moss_ref_missing_bank_v4">"One bank of the v4 adapter is missing: %1$s will be read as one character. Prepare the reference files again to rebuild it."</string>
     <string name="moss_ref_upgrade">"The reference files here are from the older conversion and hold only the one-character bank.\n\nSeparate characters and Style only need the v4 three-bank adapter: download the SnapRef source once more (%1$d MB) and convert it (about 1.8 GB). One conversion covers all three modes, so nothing is downloaded again for switching; the files that work now stay until it succeeds."</string>
+    <string name="moss_ref_repair">"The v4 reference files are incomplete: a bank is missing after a replacement that was cut short or a file removed by hand. The one-character bank still works.\n\nDownload the SnapRef source again (%1$d MB) to rebuild all three banks; the files that work now stay until it succeeds."</string>
     <string name="moss_ref_convert">"Convert"</string>
     <string name="moss_ref_convert_note">"The SnapRef source file is already on the phone: nothing is downloaded, it is converted into the three banks (about 1.8 GB)."</string>
     <string name="moss_ref_mode">"Reference mode"</string>

@@ -36,6 +36,126 @@ class SnapRefTest {
         val src = System.getenv("KROMA_SNAPREF_FILE")?.let { File(it) }; assumeTrue(src != null)
         LoraImport.convertSnapRef(src!!, File(System.getenv("KROMA_SNAPREF_DIR")!!, "conv").apply { mkdirs() })
     }
+    /** the four install states the dialog and the bank line distinguish, from files on the disk */
+    @Test fun installStates() {
+        val root = File(System.getProperty("java.io.tmpdir"), "metheus-snapref-install-" + System.nanoTime())
+        try {
+            val d = SnapRef.dir(root).apply { mkdirs() }
+            fun char() { listOf("snapref_draw.bin", "role.f32", "read/info.json").forEach { File(d, it).apply { parentFile.mkdirs(); writeText("x") } } }
+            fun bank(b: SnapRef.Bank) { File(d, b.drawFile).writeText("x"); File(d, b.roleFile).writeText("x")
+                File(d, "${b.readDir}/info.json").apply { parentFile.mkdirs(); writeText("x") } }
+            assertEquals(SnapRef.Install.NONE, SnapRef.install(root))
+            char(); assertEquals(SnapRef.Install.LEGACY, SnapRef.install(root))
+            assertFalse(SnapRef.has(root, SnapRef.Bank.STYLE))
+            assertEquals(SnapRef.Bank.CHAR, SnapRef.bankFor(root, "style", 1))
+            SnapRef.version(root).writeText("2")
+            assertEquals(SnapRef.Install.INCOMPLETE, SnapRef.install(root))
+            assertEquals(SnapRef.Bank.CHAR, SnapRef.bankFor(root, "style", 1))
+            assertEquals(SnapRef.Bank.CHAR, SnapRef.bankFor(root, "multi", 2))
+            bank(SnapRef.Bank.STYLE)
+            assertEquals(SnapRef.Bank.STYLE, SnapRef.bankFor(root, "style", 1))
+            assertEquals(SnapRef.Install.INCOMPLETE, SnapRef.install(root))
+            bank(SnapRef.Bank.MULTI)
+            assertEquals(SnapRef.Install.READY, SnapRef.install(root))
+            assertEquals(SnapRef.Bank.MULTI, SnapRef.bankFor(root, "multi", 2))
+            assertEquals(SnapRef.Bank.CHAR, SnapRef.bankFor(root, "multi", 1))
+        } finally { root.deleteRecursively() }
+    }
+    /** a conversion's staging / backup folders are neither read cache nor adapter size */
+    @Test fun leftoversAreNotCacheFiles() {
+        val root = File(System.getProperty("java.io.tmpdir"), "metheus-snapref-leftovers-" + System.nanoTime())
+        try {
+            val d = SnapRef.dir(root).apply { mkdirs() }
+            val stage = SnapRef.stage(d).apply { mkdirs(); File(this, "snapref_draw.bin").writeText("x") }
+            val old = SnapRef.backup(d).apply { mkdirs(); File(this, "role.f32").writeText("x") }
+            File(d, "cache/p_a.kv").apply { parentFile.mkdirs(); writeText("x") }
+            File(d, "ref.kv").writeText("x")
+            assertEquals(setOf(stage, old), SnapRef.leftovers(d).toSet())
+            assertEquals(setOf(File(d, "cache/p_a.kv"), File(d, "ref.kv")), SnapRef.cacheFiles(d).toSet())
+            assertTrue(SnapRef.isLeftover(stage) && SnapRef.isLeftover(old))
+            assertFalse(SnapRef.isLeftover(File(d, "cache/p_a.kv")))
+            SnapRef.forget(root)                 // clearing only the read cache must not touch a live conversion's files
+            assertTrue(stage.isDirectory && File(stage, "snapref_draw.bin").isFile)
+            assertTrue(old.isDirectory && File(old, "role.f32").isFile)
+        } finally { root.deleteRecursively() }
+    }
+    private fun scratch(tag: String) = File(System.getProperty("java.io.tmpdir"), "metheus-snapref-$tag-" + System.nanoTime()).apply { mkdirs() }
+    private fun wholeAdapter(d: File, tag: String) {
+        for (b in SnapRef.Bank.values()) {
+            File(d, b.drawFile).writeText("$tag-${b.id}-draw")
+            File(d, b.roleFile).writeText("$tag-${b.id}-role")
+            File(d, "${b.readDir}/info.json").apply { parentFile.mkdirs(); writeText("$tag-${b.id}-info") }
+        }
+        File(d, SnapRef.VERSION_FILE).writeText("2")
+    }
+    /** the commit marker lives in the adapter's folder but is a leftover, not an adapter byte or read cache */
+    @Test fun commitMarkerIsALeftover() {
+        val root = scratch("commit-marker")
+        try {
+            val d = SnapRef.dir(root).apply { mkdirs() }
+            val c = SnapRef.committed(d).apply { writeText("1") }
+            SnapRef.stage(d).mkdirs()
+            assertEquals(setOf(c, SnapRef.stage(d)), SnapRef.leftovers(d).toSet())
+            assertTrue(SnapRef.isLeftover(c))
+            assertFalse(SnapRef.isLeftover(File(d, SnapRef.VERSION_FILE)))
+            assertEquals(emptyList<File>(), SnapRef.cacheFiles(d))
+        } finally { root.deleteRecursively() }
+    }
+    /** killed partway through deleting the backup: the new adapter stays whole, no old bank is ever put back over it */
+    @Test fun committedBackupIsOnlyDeleted() {
+        val root = scratch("committed")
+        try {
+            val d = SnapRef.dir(root).apply { mkdirs() }
+            wholeAdapter(d, "new")
+            SnapRef.committed(d).writeText("1")
+            val old = SnapRef.backup(d).apply { mkdirs() }
+            File(old, SnapRef.BACKUP_DONE).writeText("1")
+            File(old, "snapref_draw_style.bin").writeText("old-style-draw")
+            File(old, "read/info.json").apply { parentFile.mkdirs(); writeText("old-char-info") }
+            LoraImport.recoverSnapRef(d)
+            assertEquals("new-style-draw", File(d, "snapref_draw_style.bin").readText())
+            assertEquals("new-char-info", File(d, "read/info.json").readText())
+            assertFalse(old.exists()); assertFalse(SnapRef.committed(d).exists())
+            assertEquals(SnapRef.Install.READY, SnapRef.install(root))
+            LoraImport.recoverSnapRef(d)                 // idempotent
+            assertEquals(SnapRef.Install.READY, SnapRef.install(root))
+        } finally { root.deleteRecursively() }
+    }
+    /** a kill while moving the new banks in: the old adapter goes back whole, even with v2 already in dir */
+    @Test fun rollbackResidueIsRestored() {
+        val root = scratch("rollback")
+        try {
+            val d = SnapRef.dir(root).apply { mkdirs() }
+            wholeAdapter(d, "old")
+            val old = SnapRef.backup(d).apply { mkdirs() }
+            for (f in d.listFiles().orEmpty()) if (f.name != SnapRef.OLD) assertTrue(f.renameTo(File(old, f.name)))
+            File(old, SnapRef.BACKUP_DONE).writeText("1")
+            File(old, SnapRef.DISCARD).writeText("1")
+            File(d, "snapref_draw_style.bin").writeText("new-style-draw")
+            File(d, SnapRef.VERSION_FILE).writeText("2")
+            LoraImport.recoverSnapRef(d)
+            assertEquals("old-style-draw", File(d, "snapref_draw_style.bin").readText())
+            assertEquals(SnapRef.Install.READY, SnapRef.install(root))
+            assertFalse(old.exists()); assertFalse(SnapRef.discard(d).exists())
+        } finally { root.deleteRecursively() }
+    }
+    /** residue an older version left (rollback short-circuited) is still restorable, never taken for a commit */
+    @Test fun oldCodeResidueStaysRecoverable() {
+        val root = scratch("old-code-residue")
+        try {
+            val d = SnapRef.dir(root).apply { mkdirs() }
+            wholeAdapter(d, "old")
+            val old = SnapRef.backup(d).apply { mkdirs() }
+            for (f in d.listFiles().orEmpty()) if (f.name != SnapRef.OLD) assertTrue(f.renameTo(File(old, f.name)))
+            File(old, SnapRef.BACKUP_DONE).writeText("1")
+            for (n in listOf(SnapRef.VERSION_FILE, "snapref_draw.bin", "role.f32")) assertTrue(File(old, n).renameTo(File(d, n)))
+            LoraImport.recoverSnapRef(d)
+            assertEquals("old-char-info", File(d, "read/info.json").readText())
+            assertEquals("old-style-draw", File(d, "snapref_draw_style.bin").readText())
+            assertEquals(SnapRef.Install.READY, SnapRef.install(root))
+            assertFalse(old.exists())
+        } finally { root.deleteRecursively() }
+    }
     @Test fun forgetDeletesTheCacheAndKeepsTheAdapter() {
         val root = File(System.getProperty("java.io.tmpdir"), "metheus-snapref-cache-test-" + System.nanoTime())
         try {
