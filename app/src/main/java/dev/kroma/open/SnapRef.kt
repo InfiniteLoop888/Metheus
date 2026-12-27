@@ -60,12 +60,13 @@ object SnapRef {
         "multi", "separate" -> if (pictures > 1 && has(root, Bank.MULTI)) Bank.MULTI else Bank.CHAR
         else -> Bank.CHAR
     }
+    private val LEGACY = listOf("ref.kv", "ref.key", "ref.kv.part", "merged.kv", "merged.key", "merged.kv.part")
+    /** the read cache only: the per-picture K/V files in cache/ and an older conversion's single-file cache beside it */
+    internal fun cacheFiles(d: File): List<File> =
+        (File(d, "cache").listFiles()?.toList() ?: emptyList()) + LEGACY.map { File(d, it) }.filter { it.isFile }
     /** everything read for references is gone (the legacy single-file cache too) */
     fun forget(root: File) = forgetDir(dir(root))
-    internal fun forgetDir(d: File) {
-        File(d, "cache").listFiles()?.forEach { it.delete() }
-        for (n in listOf("ref.kv", "ref.key", "ref.kv.part", "merged.kv", "merged.key", "merged.kv.part")) File(d, n).delete()
-    }
+    internal fun forgetDir(d: File) { cacheFiles(d).forEach { it.deleteRecursively() } }
 
     // ---------------------------------------------------------------- the picture, as the adapter's training prepared it (its core/imaging.py)
     const val MAX_PIXELS = 524_288          // 2,048 tokens of 16 x 16
@@ -128,7 +129,7 @@ object SnapRef {
         require(has(root, bank)) { "the ${bank.id} part of the SnapRef adapter is not installed" }
         cache(root).mkdirs()
         // an older conversion's cache sits beside cache/ and is never read again (it can be close to a GB)
-        for (n in listOf("ref.kv", "ref.key", "ref.kv.part", "merged.kv", "merged.key", "merged.kv.part")) File(dir(root), n).delete()
+        for (n in LEGACY) File(dir(root), n).delete()
         // in a folder of its own: beside the drawing set it would take that one's place in the engine's LoRA cache
         val rs = LoraSet.write(File(dir(root), ".read_set_${bank.id}.txt"), set + (readDir(root, bank) to 1f))
         val w0 = File(eng, "weights_b0.f16"); val drawF = draw(root, bank); val roleF = roleFile(root, bank)

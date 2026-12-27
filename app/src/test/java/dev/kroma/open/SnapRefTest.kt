@@ -36,4 +36,20 @@ class SnapRefTest {
         val src = System.getenv("KROMA_SNAPREF_FILE")?.let { File(it) }; assumeTrue(src != null)
         LoraImport.convertSnapRef(src!!, File(System.getenv("KROMA_SNAPREF_DIR")!!, "conv").apply { mkdirs() })
     }
+    @Test fun forgetDeletesTheCacheAndKeepsTheAdapter() {
+        val root = File(System.getProperty("java.io.tmpdir"), "metheus-snapref-cache-test-" + System.nanoTime())
+        try {
+            val dir = SnapRef.dir(root).apply { mkdirs() }
+            val adapter = listOf("snapref_draw.bin", "role.f32", "v2", "read/info.json").map { File(dir, it) }
+            val caches = listOf("cache/p_a.kv", "cache/m_b.kv.part").map { File(dir, it) }
+            val legacy = listOf("ref.kv", "merged.key").map { File(dir, it) }
+            (adapter + caches + legacy).forEach { it.parentFile.mkdirs(); it.writeText("x") }
+            val got = SnapRef.cacheFiles(dir).map { it.absolutePath }.toSet()
+            assertEquals((caches + legacy).map { it.absolutePath }.toSet(), got)
+            assertTrue(adapter.none { it.absolutePath in got })
+            SnapRef.forget(root)
+            (caches + legacy).forEach { assertFalse(it.exists()) }
+            adapter.forEach { assertTrue(it.isFile) }
+        } finally { root.deleteRecursively() }
+    }
 }
