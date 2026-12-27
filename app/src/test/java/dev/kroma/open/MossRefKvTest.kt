@@ -70,6 +70,65 @@ class MossRefKvTest {
         } finally { dir.deleteRecursively() }
     }
 
+    /** a cache file in the engine's layout: header, positions, then for every block K and V in their 32 x 32 interleaved layouts */
+    private fun writeKv(f: File, nKeep: Int, rows: Int, value: (Int, Int) -> Short) {
+        val off = MossRefKv.dataOff(nKeep)
+        val k = ShortArray(rows * 3072); val v = ShortArray(rows * 3072)
+        for (r in 0 until rows) for (d in 0 until 3072) { val x = value(r, d); k[kIdx(r, d, rows)] = x; v[vIdx(r, d, rows)] = x }
+        val kb = ByteBuffer.allocate(rows * 3072 * 2).order(ByteOrder.LITTLE_ENDIAN).apply { asShortBuffer().put(k) }.array()
+        val vb = ByteBuffer.allocate(rows * 3072 * 2).order(ByteOrder.LITTLE_ENDIAN).apply { asShortBuffer().put(v) }.array()
+        RandomAccessFile(f, "rw").use { o ->
+            val hb = ByteBuffer.allocate(MossRefKv.HEADER).order(ByteOrder.LITTLE_ENDIAN)
+            intArrayOf(MossRefKv.MAGIC, MossRefKv.VERSION, MossRefKv.NB, MossRefKv.D, MossRefKv.HEADS, nKeep, rows, 0).forEach { hb.putInt(it) }
+            hb.putLong(off); o.write(hb.array())
+            val pb = ByteBuffer.allocate(nKeep * MossRefKv.POS).order(ByteOrder.LITTLE_ENDIAN)
+            for (t in 0 until nKeep) { pb.putFloat(1f); pb.putFloat(t.toFloat()); pb.putFloat((t % 16).toFloat()) }
+            o.write(pb.array())
+            val pad = off - MossRefKv.HEADER - nKeep.toLong() * MossRefKv.POS
+            if (pad > 0) o.write(ByteArray(pad.toInt()))
+            repeat(MossRefKv.NB) { o.write(kb); o.write(vb) }
+        }
+    }
+
+    /** several references are joined in order: each kept row's K and V lands on its joined row in the engine's layout, padding stays zero */
+    @Test fun mergeJoinsKeptRowsIntoTheEngineLayout() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "metheus-mossrefkv-merge-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val specs = listOf(5 to 32, 33 to 64, 7 to 32)   // nKeep to rows
+            fun valOf(i: Int, r: Int, d: Int) = ((i * 7001 + r * 3072 + d) % 30000 + 1).toShort()
+            val srcs = specs.mapIndexed { i, (nKeep, rows) ->
+                File(dir, "src$i.kv").also { writeKv(it, nKeep, rows) { r, d -> if (r < nKeep) valOf(i, r, d) else 0 } }
+            }
+            val total = specs.sumOf { it.first }; val R = MossGen.rows(total); val off = MossRefKv.dataOff(total)
+            val out = File(dir, "joined.kv")
+            MossRefKv.merge(srcs, out)
+            assertEquals("joined file has the engine's exact size", MossRefKv.fileSize(total), out.length())
+            val head = MossRefKv.readHead(out)
+            assertEquals(total, head.nKeep); assertEquals(R, head.rows); assertEquals(off, head.dataOff)
+            // positions follow in source order
+            val wantPos = ByteArray(total * MossRefKv.POS); var at = 0
+            for ((i, f) in srcs.withIndex()) {
+                val n = MossRefKv.readHead(f).nKeep * MossRefKv.POS
+                RandomAccessFile(f, "r").use { it.seek(MossRefKv.HEADER.toLong()); it.readFully(wantPos, at, n) }; at += n
+            }
+            val gotPos = ByteArray(total * MossRefKv.POS)
+            RandomAccessFile(out, "r").use { it.seek(MossRefKv.HEADER.toLong()); it.readFully(gotPos) }
+            assertArrayEquals(wantPos, gotPos)
+            // every layer's K and V, as the engine reads them for the joined row count
+            val want = ShortArray(R * 3072 * 2); var row = 0
+            for ((i, spec) in specs.withIndex()) {
+                for (r in 0 until spec.first) for (d in 0 until 3072) { val x = valOf(i, r, d); want[kIdx(row + r, d, R)] = x; want[R * 3072 + vIdx(row + r, d, R)] = x }
+                row += spec.first
+            }
+            val layer = ByteArray(MossRefKv.layerBytes(R).toInt())
+            RandomAccessFile(out, "r").use { s -> for (l in 0 until MossRefKv.NB) {
+                s.seek(off + l.toLong() * layer.size); s.readFully(layer)
+                val got = ShortArray(R * 3072 * 2); ByteBuffer.wrap(layer).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(got)
+                assertArrayEquals("block $l K and V", want, got)
+            } }
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun banksNeedTheirFiles() {
         val root = File(System.getProperty("java.io.tmpdir"), "metheus-snapref-test-" + System.nanoTime())
         try {
