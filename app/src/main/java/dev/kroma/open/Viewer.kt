@@ -172,6 +172,17 @@ internal class InfoPane(ctx: Context, private val zoom: View, private val info: 
     private companion object { const val LINES = 6 }     // place, model, size and steps, seed, time, battery
 }
 
+/** The reference the picture was drawn with: a MOSS SnapRef reference (adapter, mode, count, strength) or the edit feature's reference count */
+internal fun referenceInfo(m: org.json.JSONObject): String? {
+    m.optString("reference").takeIf { it.isNotEmpty() }?.let { name ->
+        val count = m.optInt("reference_count", 1)
+        val pct = Math.round(m.optDouble("reference_strength", 1.0) * 100).toInt()
+        return tr(R.string.info_reference, name, tr(modeName(m.optString("reference_mode"))), count, pct)
+    }
+    val edit = m.optInt("references", 0)
+    return if (edit > 0) tr(R.string.info_references_d, edit) else null
+}
+
 /**
  * The viewer's information panel: the picture's settings and, for pictures made since it was added (GenStats), the time it
  * took and the battery's temperature over it. The prompt is left out: it is long and on the main screen already.
@@ -184,6 +195,7 @@ internal fun pictureInfo(meta: String?): String {
         .takeIf { it.isNotEmpty() }?.let { out.add(it) }
     // a fine-tune brought in: the model line alone reads the same as the built-in model's (its weight format is the fine-tune's)
     m.optString("finetune").takeIf { it.isNotEmpty() }?.let { out.add(tr(R.string.info_finetune_s).format(it)) }
+    referenceInfo(m)?.let { out.add(it) }
     val size = if (m.has("width")) "${m.optInt("width")}×${m.optInt("height")}" else null
     val steps = if (m.has("steps")) tr(R.string.info_d_steps).format(m.optInt("steps")) else null
     listOfNotNull(size, steps, m.optString("sampler").takeIf { it.isNotEmpty() }?.let { s -> s + (m.optString("scheduler").takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "") },

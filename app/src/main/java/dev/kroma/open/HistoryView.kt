@@ -538,6 +538,7 @@ internal fun historyInfo(m: JSONObject): String {
     m.optString("model").takeIf { it.isNotEmpty() }?.let { out.add(it) }
     m.optString("model_family").takeIf { it.isNotEmpty() && it != m.optString("model") }?.let { out.add("模型类型：$it") }
     m.optString("finetune").takeIf { it.isNotEmpty() }?.let { out.add(tr(R.string.info_finetune_s).format(it)) }
+    referenceInfo(m)?.let { out.add(it) }
     val uw = m.optInt("upscaled_from_w", 0); val uh = m.optInt("upscaled_from_h", 0)
     if (uw > 0) {
         out.add("原始分辨率：${uw}×${uh}")

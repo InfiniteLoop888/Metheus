@@ -43,7 +43,7 @@ internal fun MainActivity.refMode(): String = apiMedia?.let { it.mossMode ?: "ch
 private fun MainActivity.apiRefMode() = apiMedia?.mossMode ?: "char"
 internal fun MainActivity.refStrength() = apiMedia?.let { (it.refStrengthPct ?: 100).coerceIn(0, 200) } ?: prefs.getInt("ref_strength", 100)
 
-private fun modeName(mode: String) = when (mode) { "multi" -> R.string.moss_ref_mode_multi; "style" -> R.string.moss_ref_mode_style; else -> R.string.moss_ref_mode_char }
+internal fun modeName(mode: String) = when (mode) { "multi" -> R.string.moss_ref_mode_multi; "style" -> R.string.moss_ref_mode_style; else -> R.string.moss_ref_mode_char }
 private fun modeHint(mode: String) = when (mode) { "multi" -> R.string.moss_ref_mode_multi_hint; "style" -> R.string.moss_ref_mode_style_hint; else -> R.string.moss_ref_mode_char_hint }
 
 /** the references' part of the main screen */
