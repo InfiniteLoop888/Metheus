@@ -1,5 +1,15 @@
 # Changes in this fork
 
+## 未发布
+
+- **MOSS 参考图生图补全（SnapRef Moss v4 多参考）**：参考图框支持最多 4 张参考图（多选一次添加，点缩略图可涂抹保留区域或移除），每种参考图可单独决定涂哪里；新增「参考模式」：同一角色（多视角）/ 分别角色（多人）/ 只参考画风，参考强度档位扩到 0.25–2.0。
+  - `LoraImport.convertSnapRef` 一次转换出 v4 适配器的三套权重（bank）：character（`read/`+`snapref_draw.bin`+`role.f32`）、style（`read_style/`+`snapref_draw_style.bin`+`role_style.f32`）、multi（`read_multi/`+`snapref_draw_multi.bin`+`role_multi.f32`），最后写版本标记 `v2`；旧版单 bank 转换会被识别为「需重新准备」，在参考图框里重新下载一次即可（转换文件约 1.8 GB）。
+  - `SnapRef` 按参考图逐张读取（每张按内容+模型+LoRA+bank 缓存 `cache/ref_i.kv`）；多张时新增 `MossRefKv.merge` 把各张的保留 token 行按引擎的 32×32 分块布局重新排列、拼接为一份联合缓存 `cache/merged.kv`（新行数 `rows(ΣnKeep)`、位置表顺序拼接），引擎一步注意力同时看到全部参考图（对应官方同一角色多图 / 多人分别角色）。单张参考不合并、直接使用。
+  - 步骤进度按「第 i/n 张参考图、读取块 b/42」显示；日志记录模式、bank、强度；PNG 元数据写入 `reference`、`reference_strength`、`reference_mode`、`reference_count`。
+  - 本地 API：MOSS 支持 `reference_image`（第 1 张）+ `reference_images`（第 2–4 张）、`reference_mask`、`reference_masks`（逐张蒙版）、`reference_mode`（`character` / `separate` / `style`，别名 `multi`/`multi_character`），并校验所选模式所需 bank 是否已安装；`docs/API.md` 中英文已更新。
+  - 限制（引擎每次只读一套适配器权重）：官方 v4 节点需要两路独立读取的「Character & Style」「Mix」模式、每张参考图单独的权重、fidelity 暂不支持；`style` 模式忽略涂抹蒙版（整张图提供画风）。
+  - 新增单元测试 `MossRefKvTest`（分块布局双射、跨行数/奇偶行拷贝、bank 判定）。
+
 ## v0.13.1-hex.42
 
 - **同步上游 v0.13.1**（fc1cd7e：8 文件 +79/-55）：Krea 2 大缓冲移出应用堆（长提示词/多 LoRA/大图不再 OOM 闪退）；Mage-Flow 在 INT8-only 芯片（8s Gen 3/4）出白线花图的修复；改文本的 Krea LoRA 全部上 NPU 计算（长提示词+多个此类 LoRA 的准备时间大减）。

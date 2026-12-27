@@ -1650,9 +1650,19 @@ open class MainActivity : Activity() {
             return
         }
         if (requestCode == PICK_MOSS_REF) {
-            if (resultCode == RESULT_OK && uri != null) { val f = refPic(); refPaint().delete()
-                runCatching { contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { o -> i.copyTo(o) } }; upright(f); Logs.add("reference set") }.onFailure { f.delete(); Logs.add("reference: ${it.message}") }
-                route() }
+            if (resultCode == RESULT_OK && (uri != null || data?.clipData != null)) {
+                // up to four references (a multiple pick): into the free slots, in the order picked
+                val uris = data?.clipData?.let { c -> (0 until c.itemCount).map { c.getItemAt(it).uri } } ?: listOfNotNull(uri)
+                val dst = (0 until REF_MAX).map { it to refSlotFile(it) }.filter { !it.second.isFile }.map { it.second }
+                if (uris.size > dst.size) status(tr(R.string.moss_ref_too_many, dst.size))
+                for ((i, u) in uris.take(dst.size).withIndex()) {
+                    val f = dst[i]; refSlotMask((0 until REF_MAX).first { refSlotFile(it) == f }).delete()
+                    runCatching { contentResolver.openInputStream(u)?.use { inp -> f.outputStream().use { o -> inp.copyTo(o) } } ?: error("could not open the picture"); upright(f) }
+                        .onFailure { f.delete(); Logs.add("reference ${i + 1}: ${it.message}") }
+                }
+                Logs.add("reference(s) set: ${refItems().size}")
+                route()
+            }
             return
         }
         if (requestCode == PICK_IMG_START && resultCode == RESULT_OK && (uri != null || data?.clipData != null)) {

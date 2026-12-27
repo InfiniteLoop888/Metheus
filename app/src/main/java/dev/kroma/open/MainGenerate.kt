@@ -535,8 +535,8 @@ internal fun MainActivity.makeMoss(root: File, prompt: String, steps0: Int, seed
     status(tr(R.string.preparing))
     // a start picture needs the VAE's encoder, which MOSS-Image's first downloads came without
     val enc = MossGen.encoderDir(root); val dn = denoisePct(); var started = false; var refUsed = 0
-    val refP = refReady(root)
-    if ((imgStart().isFile || refP != null) && enc == null) { Logs.add("img2img: no encoder (moss_bundle/vae/fvenc.w)"); status(tr(R.string.moss_needs_encoder)); return false }
+    val refP = refPics(root) ?: run { status(tr(R.string.moss_ref_need_files)); return false }
+    if ((imgStart().isFile || refP.isNotEmpty()) && enc == null) { Logs.add("img2img: no encoder (moss_bundle/vae/fvenc.w)"); status(tr(R.string.moss_needs_encoder)); return false }
     // HaDeS-MOSS-Turbo (the default) or, chosen in extended mode, any shared sampler on the model as released
     // the mode off and the built-in model drawing: its turbo, whatever fine-tune is chosen for the mode (its settings are not this model's)
     val ft = Custom.isFineTune(root, "moss"); val steps = steps0
@@ -576,11 +576,17 @@ internal fun MainActivity.makeMoss(root: File, prompt: String, steps0: Int, seed
         val pids = MossText.ids(tok, prompt); val (hid, t) = MossText.hidden(qte, pids, { Logs.add(it) }) { d, n -> teStatus(d, n) }
         val nids = if (tune.usesCfg) MossText.ids(tok, tune.negative) else IntArray(0)
         val neg = if (tune.usesCfg) MossText.hidden(qte, nids, { Logs.add(it) }) { d, n -> teStatus(d, n) } else null
-        // a character reference (SnapRef): read once, then every step looks at it too
-        if (refP != null) {
-            g.ref = SnapRef.open(root, g, eng, refP, set, enc!!, models.freeBytes(), { need, free -> error(tr(R.string.moss_ref_no_room, gb(need), gb(free))) }, { stopRequested }, { Logs.add(it) }) { b ->
-                if (!stopRequested) status(tr(R.string.moss_ref_reading, b * 100 / nb)) }
-            refUsed = refStrength(); g.refStrength = refUsed / 100f; Logs.add("reference: strength $refUsed%")
+        // character / style references (SnapRef Moss v4): each read once, all of them looked at by every step (strength 0: not at all)
+        if (refP.isNotEmpty() && refStrength() <= 0) Logs.add("reference: strength 0, drawn without it")
+        if (refP.isNotEmpty() && refStrength() > 0) {
+            val mode = refMode(); val bank = SnapRef.bankFor(root, mode, refP.size)
+            if (mode == "multi" && refP.size > 1 && bank != SnapRef.Bank.MULTI) Logs.add("reference: separate characters needs the multi-person bank of the adapter; read as one character instead")
+            if (mode == "style" && bank != SnapRef.Bank.STYLE) Logs.add("reference: style needs the style bank of the adapter; read as one character instead")
+            refUsed = refStrength(); g.refStrength = refUsed / 100f
+            Logs.add("reference: ${refP.size} picture(s), mode $mode, bank ${bank.id}, strength $refUsed%")
+            g.ref = SnapRef.open(root, g, eng, refP, bank, set, enc!!, models.freeBytes(), { need, free -> error(tr(R.string.moss_ref_no_room, gb(need), gb(free))) }, { stopRequested }, { Logs.add(it) },
+                onRef = { i, n -> if (!stopRequested) status(tr(R.string.moss_ref_reading_n, i + 1, n, 0)) },
+                onBlock = { i, b -> if (!stopRequested) status(tr(R.string.moss_ref_reading_n, i + 1, refP.size, b * 100 / nb)) })
             if (stopRequested) throw InterruptedException("stopped")
         }
         // img2img, inpaint, outpaint: as Krea 2's and Anima's (generate), through FLUX.2's VAE encoder
@@ -607,7 +613,7 @@ internal fun MainActivity.makeMoss(root: File, prompt: String, steps0: Int, seed
         put("sampler", tune.sampler); put("scheduler", tune.scheduler)
         if (turbo) put("turbo", turboDir.name)   // turbo4 / turbo8：HaDeS 蒸馏对
         if (started) put("denoise", dn / 100.0)
-        if (refUsed > 0) { put("reference", SnapRef.NAME); put("reference_strength", refUsed / 100.0) }
+        if (refP.isNotEmpty() && refUsed > 0) { put("reference", SnapRef.NAME); put("reference_mode", refMode()); put("reference_count", refP.size); put("reference_strength", refUsed / 100.0) }
         Advanced.custom("moss").takeIf { Custom.isFineTune(root, "moss") }?.let { put("finetune", it) }
     }.toString()
     if (!deliver(bmp, prompt, "kroma_$seed", meta, "moss")) return false

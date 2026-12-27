@@ -197,7 +197,7 @@ object ApiServer {
         sse(out, """{"type":"progress","step":0,"total_steps":${job.steps},"percent":0}""")
         out.flush()
         act.runOnUiThread { act.generate(listOf(job)) }
-        Logs.add("api: job started (model=${job.model}, ${job.w}×${job.h}, ${job.steps} steps, sampler=${job.sampler ?: "(app)"}, scheduler=${job.scheduler ?: "(app)"}, cfg=${job.cfg ?: "(app)"}, ref=${job.media?.refFile != null}, init=${job.media?.initFile != null})")
+        Logs.add("api: job started (model=${job.model}, ${job.w}×${job.h}, ${job.steps} steps, sampler=${job.sampler ?: "(app)"}, scheduler=${job.scheduler ?: "(app)"}, cfg=${job.cfg ?: "(app)"}, ref=${job.media?.let { (it.mossRefs.isNotEmpty() || it.refFile != null || it.refFiles.isNotEmpty()) } ?: false}${job.media?.mossRefs?.takeIf { it.isNotEmpty() }?.let { "x${it.size}/${job.media?.mossMode ?: "char"}" } ?: ""}, init=${job.media?.initFile != null})")
 
         val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
         while (System.currentTimeMillis() < deadline) {
@@ -303,11 +303,14 @@ object ApiServer {
         val expanded = act.expandPromptFor(model, raw)
         // 参考图 / 起始图（base64 JSON 字段）：每张图的媒体按请求自包含，不读写界面缓存里的参考图/起始图
         val media = parseMedia(act, req, model)
-        // MOSS 参考图需要 App 里已装好 SnapRef 适配器与 VAE 编码器（否则生成时会静默退回纯文生图，这里明确报错）
-        if (model == "moss" && media.refFile != null) {
+        // MOSS 参考图需要 App 里已装好 SnapRef 适配器（含所选模式所需的 bank）与 VAE 编码器（否则生成时会静默退回纯文生图，这里明确报错）
+        if (model == "moss" && media.mossRefs.isNotEmpty()) {
             val root = act.models.root
             if (!SnapRef.present(root)) throw IllegalArgumentException("moss reference (SnapRef) files are not installed: open the app's MOSS reference box once to download them")
             if (MossGen.encoderDir(root) == null) throw IllegalArgumentException("moss VAE encoder (moss_bundle/vae/fvenc.w) is missing: cannot read the reference picture")
+            val mode = media.mossMode ?: "char"
+            if (mode == "style" && !SnapRef.has(root, SnapRef.Bank.STYLE)) throw IllegalArgumentException("reference_mode=style needs the v4 SnapRef adapter: download it again from the app's MOSS reference box")
+            if (mode == "multi" && media.mossRefs.size > 1 && !SnapRef.has(root, SnapRef.Bank.MULTI)) throw IllegalArgumentException("reference_mode=separate needs the v4 SnapRef adapter: download it again from the app's MOSS reference box")
         }
         return MainActivity.Job(expanded, steps, seed, w, h, model, loras, raw = raw,
             format = req.optString("format", "rgb").trim().lowercase(), sampler = reqSampler, scheduler = reqSched,
@@ -336,8 +339,9 @@ object ApiServer {
         } else null
         val refs = ArrayList<File>()
         val arr = req.optJSONArray("reference_images")
+        val limit = if (model == "moss") SnapRef.MAX_REFS else MAX_REF_IMAGES
         if (arr != null) {
-            for (i in 0 until minOf(arr.length(), MAX_REF_IMAGES)) {
+            for (i in 0 until minOf(arr.length(), limit)) {
                 decodeImage(act, arr.opt(i), dir, "ref${i + 1}.img")?.let { refs.add(it) }
             }
         }
@@ -345,16 +349,38 @@ object ApiServer {
         var refFile: File? = null
         var refMaskFile: File? = null
         var refFiles: List<File> = refs
+        var mossRefs: List<File> = emptyList()
+        var mossMasks: List<File?> = emptyList()
+        var mossMode: String? = null
         if (model == "moss") {
-            refFile = single ?: refs.firstOrNull()
-            if (refFile != null) refMaskFile = decodeImage(act, req.opt("reference_mask"), dir, "ref_mask.png")
-            refFiles = emptyList()
+            // MOSS: reference_image (if given) is the first reference, reference_images[] the ones after it; up to 4
+            // masks: reference_masks[i] for reference i (reference_mask alone: the first reference's)
+            val order = (if (single != null) listOf(single) else emptyList()) + refs
+            val masksArr = req.optJSONArray("reference_masks")
+            val mr = ArrayList<File>(); val mm = ArrayList<File?>()
+            for (i in 0 until minOf(order.size, SnapRef.MAX_REFS)) {
+                mr.add(order[i])
+                val raw = masksArr?.opt(i) ?: if (i == 0) req.opt("reference_mask") else null
+                mm.add(decodeImage(act, raw, dir, "ref_mask${i + 1}.png"))
+            }
+            mossRefs = mr; mossMasks = mm; refFiles = emptyList()
+            refFile = mossRefs.firstOrNull(); refMaskFile = mossMasks.firstOrNull()
+            mossMode = mossModeOf(req)
         } else if (single != null && refFiles.isEmpty()) {
             refFiles = listOf(single)
         }
         return JobMedia(initFile = init, maskFile = mask, denoisePct = denoise, fit = fit,
             refFile = refFile, refMaskFile = refMaskFile, refStrengthPct = refStrength ?: if (refFile != null) 100 else null,
-            refFiles = refFiles)
+            refFiles = refFiles, mossRefs = mossRefs, mossMasks = mossMasks, mossMode = mossMode)
+    }
+
+    /** MOSS reference_mode: character / separate (multi) / style; "multi_character": true is the older name for separate */
+    private fun mossModeOf(req: JSONObject): String = when (req.optString("reference_mode", "").trim().lowercase().replace('-', '_')) {
+        "" -> if (req.optBoolean("multi_character", false)) "multi" else "char"
+        "char", "character", "same", "same_character", "views", "one" -> "char"
+        "multi", "separate", "separate_characters", "multi_character" -> "multi"
+        "style" -> "style"
+        else -> throw IllegalArgumentException("reference_mode must be character, separate or style")
     }
 
     /** 强度解析：0..1 的分率（0.6→60%，1.0→100%）或 1 以上的百分数（60→60%，150→150%）；上限 [max] */

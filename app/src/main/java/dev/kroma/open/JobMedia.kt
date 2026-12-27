@@ -15,8 +15,10 @@ import java.io.File
  *  - [initFile] start picture for img2img (Krea / Anima / Klein / MOSS), [maskFile] white-on-black
  *    mask for inpaint (same frame as the start picture), [fit] true = outpaint (fit inside, draw the rest),
  *    [denoisePct] redraw strength 0..100 (steps before the start are skipped).
- *  - [refFile] MOSS-Image SnapRef character reference (with optional [refMaskFile]: white = the part to keep),
- *    [refStrengthPct] how strongly it is followed 0..200 (100 = default).
+ *  - [mossRefs] MOSS-Image SnapRef references in order (up to 4: one character's views, or one picture per character, or a style),
+ *    [mossMasks] their masks in the same order (white = the part to keep; null: the whole picture; not used in "style" mode),
+ *    [mossMode] "char" (one character / one style with the character bank), "multi" (separate characters) or "style",
+ *    [refStrengthPct] how strongly they are followed 0..200 (100 = default). [refFile] / [refMaskFile] hold the first of them.
  *  - [refFiles] reference pictures for edit models (Klein / Mage-Flow / Krea edit, up to 3).
  */
 data class JobMedia(
@@ -28,4 +30,7 @@ data class JobMedia(
     val refMaskFile: File? = null,
     val refStrengthPct: Int? = null,
     val refFiles: List<File> = emptyList(),
+    val mossRefs: List<File> = emptyList(),
+    val mossMasks: List<File?> = emptyList(),
+    val mossMode: String? = null,
 )

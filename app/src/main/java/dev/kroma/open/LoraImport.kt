@@ -864,43 +864,70 @@ object LoraImport {
     }
 
     /**
-     * SnapRef for MOSS-Image (snapref-moss/1) into what the engine reads: read/ (the reading LoRA, a MOSS LoRA folder like [convertMoss]'s), role.f32 (added to a
-     * reference's time embedding) and, last, snapref_draw.bin (a 32-byte header, lam [layers x heads] f32, then per layer the drawing LoRA's q.A q.B o.A o.B in fp16).
+     * SnapRef for MOSS-Image (snapref-moss/1, v3 and v4) into what the engine reads -- a bank each (SnapRef.Bank): its reading LoRA folder
+     * (read/, read_style/, read_multi/: MOSS LoRA folders like [convertMoss]'s), its role.f32 (added to a reference's time embedding) and its
+     * drawing file (a 32-byte header, lam [layers x heads] f32, then per layer the drawing LoRA's q.A q.B o.A o.B in fp16).
+     *   character: the first character_rank ranks of read./draw. under character.lam (v3: all of them under lam) -> read/, snapref_draw.bin, role.f32;
+     *   style (v4): all ranks of read./draw. under lam -> read_style/, snapref_draw_style.bin, role_style.f32;
+     *   separate characters (v4): the multi.read./multi.draw. part at its own rank, multi.lam and multi.role -> read_multi/, snapref_draw_multi.bin, role_multi.f32.
+     * SnapRef.VERSION_FILE is written last, so an interrupted conversion leaves nothing the app takes for ready.
      */
     fun convertSnapRef(src: File, dir: File) = RandomAccessFile(src, "r").use { raf ->
         val rd = Reader(raf); val ts = rd.ts; val nb = 42; val d = 3072; val h = 24
         val about = rd.meta?.optString("snapref")?.takeIf { it.isNotEmpty() }?.let { JSONObject(it) } ?: error(UNSUPPORTED)
-        require(about.optString("format") == "snapref-moss/1") { UNSUPPORTED }
+        require(about.optString("format") == "snapref-moss/1" && about.optString("wiring", "TA") == "TA") { UNSUPPORTED }
         val rank = about.getInt("rank"); val scale = (about.optDouble("alpha", rank.toDouble()) / rank).toFloat()
         val two = ts.containsKey("character.lam"); val cr = if (two) about.getInt("character_rank") else rank
         require(rank in 1..512 && cr in 1..rank && (!two || cr < rank && scale == 1f)) { UNSUPPORTED }
         fun t(n: String, vararg s: Int): FloatArray { val x = rd.read(ts[n]?.takeIf { it.shape.contentEquals(s) } ?: error("$UNSUPPORTED ($n)"))
             ts[n + "_scale"]?.let { q -> require(s.size == 2 && q.shape.contentEquals(intArrayOf(s[0], 1))) { UNSUPPORTED }; val k = rd.read(q); for (i in x.indices) x[i] *= k[i / s[1]] }
             return x }
-        /** the ranks from [a] to [z] of a pair's A [rank x n] or B [n x rank] */
-        fun down(x: FloatArray, n: Int, a: Int, z: Int) = if (a == 0 && z == rank) x else x.copyOfRange(a * n, z * n)
-        fun up(x: FloatArray, a: Int, z: Int) = if (a == 0 && z == rank) x else FloatArray(x.size / rank * (z - a)) { x[it / (z - a) * rank + a + it % (z - a)] }
-        val read = File(dir, "read"); val draw = File(dir, "snapref_draw.bin"); draw.delete(); read.deleteRecursively(); read.mkdirs()
-        val parts = listOf(Triple(read, 0, cr))        // v4: the first ranks are the character's, the rest the drawing style's (not used)
-        for (i in 0 until nb) {
-            for (m in listOf("q", "k", "v", "o", "ffn_down")) { val (inD, outD) = MOSS_IO[m]!!; val p = "read.layers.$i.$m"; val a = t("$p.A", rank, inD); val b = t("$p.B", outD, rank)
-                for ((f, r0, r1) in parts) { write(File(f, "layers.$i.proj.$m.A.f16"), down(a, inD, r0, r1)); write(File(f, "layers.$i.proj.$m.B.f16"), up(b, r0, r1), scale) } }
-            val p = "read.layers.$i.ffn_up_gate"; val a = t("$p.A", rank, d); val b = t("$p.B", 16384, rank)
-            for ((f, r0, r1) in parts) { val bb = up(b, r0, r1); val aa = down(a, d, r0, r1)
-                for ((j, m) in listOf("ffn_up", "ffn_gate").withIndex()) { write(File(f, "layers.$i.proj.$m.A.f16"), aa); write(File(f, "layers.$i.proj.$m.B.f16"), bb.copyOfRange(j * bb.size / 2, (j + 1) * bb.size / 2), scale) } }
+        /** the ranks from [a] to [z] of a pair's A [full x n] or B [n x full] */
+        fun down(x: FloatArray, n: Int, a: Int, z: Int, full: Int) = if (a == 0 && z == full) x else x.copyOfRange(a * n, z * n)
+        fun up(x: FloatArray, a: Int, z: Int, full: Int) = if (a == 0 && z == full) x else FloatArray(x.size / full * (z - a)) { x[it / (z - a) * full + a + it % (z - a)] }
+
+        File(dir, SnapRef.VERSION_FILE).delete()
+        val banks = SnapRef.Bank.values()
+        for (k in banks) { File(dir, k.drawFile).delete(); File(dir, k.roleFile).delete(); File(dir, k.readDir).deleteRecursively() }
+        for (k in banks) File(dir, k.readDir).mkdirs()
+        val mm = about.optJSONObject("multi"); val mRank = mm?.optInt("rank", 0) ?: 0
+        val multi = mm != null && mRank in 1..512 && ts.containsKey("multi.lam") && ts.containsKey("multi.role")
+        val mScale = if (multi) (mm!!.optDouble("alpha", mRank.toDouble()) / mRank).toFloat() else 1f
+        val info = infoOf(src).put("source", src.name).toString()
+        /** one source of read tensors ([srcPrefix]: "read" or "multi.read") at [full] ranks into the folders of [parts], ranks [p[1], p[2]) each at scale [p[3]] */
+        class Part(val folder: File, val a: Int, val z: Int, val sc: Float, val full: Int)
+        fun bankRead(srcPrefix: String, parts: List<Part>) {
+            if (parts.isEmpty()) return
+            for (i in 0 until nb) {
+                for (m in listOf("q", "k", "v", "o", "ffn_down")) { val (inD, outD) = MOSS_IO[m]!!; val p = "$srcPrefix.layers.$i.$m"
+                    val a = t("$p.A", parts[0].full, inD); val b = t("$p.B", outD, parts[0].full)
+                    for (s in parts) { write(File(s.folder, "layers.$i.proj.$m.A.f16"), down(a, inD, s.a, s.z, s.full)); write(File(s.folder, "layers.$i.proj.$m.B.f16"), up(b, s.a, s.z, s.full), s.sc) } }
+                val p = "$srcPrefix.layers.$i.ffn_up_gate"; val a = t("$p.A", parts[0].full, d); val b = t("$p.B", 16384, parts[0].full)
+                for (s in parts) { val bb = up(b, s.a, s.z, s.full); val aa = down(a, d, s.a, s.z, s.full)
+                    for ((j, m) in listOf("ffn_up", "ffn_gate").withIndex()) { write(File(s.folder, "layers.$i.proj.$m.A.f16"), aa); write(File(s.folder, "layers.$i.proj.$m.B.f16"), bb.copyOfRange(j * bb.size / 2, (j + 1) * bb.size / 2), s.sc) } }
+            }
         }
-        val role = t("role", d); val rb = ByteBuffer.allocate(d * 4).order(ByteOrder.LITTLE_ENDIAN); role.forEach { rb.putFloat(it) }
-        File(dir, "role.f32").writeBytes(rb.array())
-        for ((f, _, _) in parts) File(f, "info.json").writeText(infoOf(src).put("source", src.name).toString())
-        fun drawing(to: File, r: Int, lam: String) { val tmp = File(dir, to.name + ".tmp")
+        // the character's ranks, the style's (both of read./draw.), then the separate-characters part of its own
+        val top = listOfNotNull(Part(File(dir, SnapRef.Bank.CHAR.readDir), 0, cr, scale, rank), if (two) Part(File(dir, SnapRef.Bank.STYLE.readDir), 0, rank, scale, rank) else null)
+        bankRead("read", top)
+        if (multi) bankRead("multi.read", listOf(Part(File(dir, SnapRef.Bank.MULTI.readDir), 0, mRank, mScale, mRank)))
+        fun role(name: String, to: File) { val r = t(name, d); val rb = ByteBuffer.allocate(d * 4).order(ByteOrder.LITTLE_ENDIAN); r.forEach { rb.putFloat(it) }; to.writeBytes(rb.array()) }
+        val roleChar = File(dir, SnapRef.Bank.CHAR.roleFile); role("role", roleChar)
+        if (two) roleChar.copyTo(File(dir, SnapRef.Bank.STYLE.roleFile), overwrite = true)
+        if (multi) role("multi.role", File(dir, SnapRef.Bank.MULTI.roleFile))
+        for (k in banks) if (File(dir, k.roleFile).isFile) File(dir, k.readDir).resolve("info.json").writeText(info)
+        fun drawing(to: File, srcPrefix: String, r: Int, sc: Float, lam: String) { val tmp = File(dir, to.name + ".tmp")
             tmp.outputStream().buffered(1 shl 20).use { o ->
                 val head = ByteBuffer.allocate(32 + nb * h * 4).order(ByteOrder.LITTLE_ENDIAN)
                 intArrayOf(0x46524E53, 1, nb, d, h, r, 0, 0).forEach { head.putInt(it) }; t(lam, nb, h).forEach { head.putFloat(it) }; o.write(head.array())
                 fun put(x: FloatArray, s: Float) { val bb = ByteBuffer.allocate(x.size * 2).order(ByteOrder.LITTLE_ENDIAN); for (v in x) bb.putShort(half(v * s)); o.write(bb.array()) }
-                for (i in 0 until nb) for (m in listOf("q", "o")) { put(down(t("draw.layers.$i.$m.A", rank, d), d, 0, r), 1f); put(up(t("draw.layers.$i.$m.B", d, rank), 0, r), scale) }
+                for (i in 0 until nb) for (m in listOf("q", "o")) { put(t("$srcPrefix.layers.$i.$m.A", r, d), 1f); put(t("$srcPrefix.layers.$i.$m.B", d, r), sc) }
             }
             if (!tmp.renameTo(to)) error("could not move ${to.name} into place") }
-        drawing(draw, cr, if (two) "character.lam" else "lam")
+        drawing(File(dir, SnapRef.Bank.CHAR.drawFile), "draw", cr, scale, if (two) "character.lam" else "lam")
+        if (two) drawing(File(dir, SnapRef.Bank.STYLE.drawFile), "draw", rank, scale, "lam")
+        if (multi) drawing(File(dir, SnapRef.Bank.MULTI.drawFile), "multi.draw", mRank, mScale, "multi.lam")
+        File(dir, SnapRef.VERSION_FILE).writeText("2")
     }
 
     // ---------------------------------------------------------------- Z-Image Turbo

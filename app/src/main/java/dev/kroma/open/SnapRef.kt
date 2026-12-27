@@ -5,12 +5,19 @@ import java.io.File
 import java.security.MessageDigest
 
 /**
- * SnapRef Moss v4 (0ppxnhximxr / ArcAnima, Apache 2.0): a picture of a character that MOSS-Image reads once and draws again in a new scene.
+ * SnapRef Moss v4 (0ppxnhximxr / ArcAnima, Apache 2.0): pictures of characters and/or styles that MOSS-Image reads once and draws again in a new scene.
  *
  * The files (moss_bundle/snapref) are made on the phone from the release's one file, fetched from its makers when the reference is first
- * asked for: read/ (the LoRA for reading the picture), role.f32, snapref_draw.bin (LoraImport.convertSnapRef). The picture as read
- * (every layer's keys and values, 0.3 to 1 GB) stays in ref.kv beside them, so the next pictures with the same reference, model and
- * LoRAs start at once; the prompt, seed, size and strength do not matter to it.
+ * asked for (LoraImport.convertSnapRef): the adapter holds three banks, each its own reading LoRA folder, role vector and drawing file --
+ *  - [Bank.CHAR]  character (the first character_rank ranks, gated by character.lam): one character, one or more views, or one style;
+ *  - [Bank.STYLE] style (all ranks, gated by lam): the full style arm of the adapter. The v4 node adds a second, independently normalised
+ *                 read on top of the character read for "Character & Style" and mixed "Mix" cards; the engine here reads one bank per pass;
+ *  - [Bank.MULTI] separate characters (multi.read/multi.draw, multi.lam, multi.role): one picture per person, two to four people.
+ * Several pictures of one pass are read one by one (each alone through the blocks) and their keys and values are joined into one cache file
+ * ([MossRefKv]); the picture then attends to all the references together, exactly as SnapRef Moss does for "Same character" and "Separate characters".
+ *
+ * The pictures as read (every layer's keys and values, 0.3 to 1 GB each) stay in cache/ref_<i>.kv beside them, and the joined file in cache/merged.kv,
+ * so the next pictures with the same references, model and LoRAs start at once; the prompt, seed, size and strength do not matter to them.
  */
 object SnapRef {
     const val REPO = "0ppxnhximxr/SnapRef-Moss-v4"
@@ -18,15 +25,44 @@ object SnapRef {
     const val URL = "https://huggingface.co/$REPO/resolve/6f274820fce56ba6ab8cf9bc03b631057bd6de9f/$FILE"
     const val SHA = "b8ab715273184e04524ac20be11fde44883d8a54acb3a330a5953fae3584eae9"
     const val MB = 706; const val NAME = "SnapRef Moss v4"
+    /** the most pictures one pass reads (SnapRef Moss: four character references) */
+    const val MAX_REFS = 4
+    /** written last by the conversion: with it, every bank the adapter has is ready */
+    const val VERSION_FILE = "v2"
+
+    /** One bank of the adapter: its reading LoRA folder, drawing file and role vector inside [dir] */
+    enum class Bank(val id: String, val readDir: String, val drawFile: String, val roleFile: String) {
+        CHAR("char", "read", "snapref_draw.bin", "role.f32"),
+        STYLE("style", "read_style", "snapref_draw_style.bin", "role_style.f32"),
+        MULTI("multi", "read_multi", "snapref_draw_multi.bin", "role_multi.f32"),
+    }
 
     fun dir(root: File) = File(root, "moss_bundle/snapref")
-    fun draw(root: File) = File(dir(root), "snapref_draw.bin")
-    private fun kv(root: File) = File(dir(root), "ref.kv")
-    private fun key(root: File) = File(dir(root), "ref.key")
-    /** the drawing file is written last: with it, all of them are there */
-    fun present(root: File) = draw(root).isFile && File(dir(root), "role.f32").isFile && File(dir(root), "read/info.json").isFile
-    /** the picture read last, gone with its picture */
-    fun forget(root: File) { key(root).delete(); kv(root).delete(); File(dir(root), "ref.kv.part").delete() }
+    fun draw(root: File, bank: Bank = Bank.CHAR) = File(dir(root), bank.drawFile)
+    fun readDir(root: File, bank: Bank = Bank.CHAR) = File(dir(root), bank.readDir)
+    fun roleFile(root: File, bank: Bank = Bank.CHAR) = File(dir(root), bank.roleFile)
+    private fun cache(root: File) = File(dir(root), "cache")
+    private fun kv(root: File, i: Int) = File(cache(root), "ref_$i.kv")
+    private fun key(root: File, i: Int) = File(cache(root), "ref_$i.key")
+    private fun merged(root: File) = File(cache(root), "merged.kv")
+    private fun mergedKey(root: File) = File(cache(root), "merged.key")
+    /** the character bank and the conversion marker are there: the adapter can be read with */
+    fun present(root: File) = draw(root).isFile && roleFile(root).isFile && File(readDir(root), "info.json").isFile && File(dir(root), VERSION_FILE).isFile
+    /** whether this adapter has [bank] (CHAR always when it is present at all) */
+    fun has(root: File, bank: Bank) = present(root) && (bank == Bank.CHAR || draw(root, bank).isFile && roleFile(root, bank).isFile && File(readDir(root, bank), "info.json").isFile)
+    /** the bank a mode and a picture count are read with: "same character" (Character) or one picture: CHAR; "multi"/"separate" with two or more and the
+     *  multi-person part of the adapter: MULTI; "style": STYLE. A missing bank falls back to CHAR (the caller logs it). */
+    fun bankFor(root: File, mode: String, pictures: Int): Bank = when (mode) {
+        "style" -> if (has(root, Bank.STYLE)) Bank.STYLE else Bank.CHAR
+        "multi", "separate" -> if (pictures > 1 && has(root, Bank.MULTI)) Bank.MULTI else Bank.CHAR
+        else -> Bank.CHAR
+    }
+    /** everything read for references is gone (the legacy single-file cache too) */
+    fun forget(root: File) {
+        cache(root).listFiles()?.forEach { it.delete() }
+        File(dir(root), "ref.kv").delete(); File(dir(root), "ref.key").delete(); File(dir(root), "ref.kv.part").delete()
+        File(dir(root), "merged.kv.part").delete()
+    }
 
     // ---------------------------------------------------------------- the picture, as the adapter's training prepared it (its core/imaging.py)
     const val MAX_PIXELS = 524_288          // 2,048 tokens of 16 x 16
@@ -74,31 +110,65 @@ object SnapRef {
         return if (nh == h) a else pass(a, h, nh, nw, nw, 1, nw, 1)
     }
 
+    private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
+
     /**
-     * The reference ready to draw with: the one read last when the picture, the model and its LoRAs are the same, else read now. [set]: the LoRAs the picture is
-     * drawn with (the reading one goes after them). [full]: called with (needed, free) bytes when there is no room for it, which ends the run.
+     * The references ready to draw with ([pics], one to [MAX_REFS]): each read on its own with [bank] and its reading LoRA, then all joined into
+     * one cache file the engine attends to (a single picture is used as read, with no copy). A picture read before with the same model, LoRA set
+     * and bank is not read again. [set]: the LoRAs the picture is drawn with (the bank's reading one goes after them). [full]: called with
+     * (needed, free) bytes when there is no room for it, which ends the run. [onRef] (i, n): picture i of n starts being read; [onBlock] (i, b): its block b.
      */
-    fun open(root: File, g: MossGen, eng: File, pic: Pic, set: List<Pair<File, Float>>, enc: File, free: Long, full: (Long, Long) -> Nothing, stopped: () -> Boolean,
-             log: (String) -> Unit, onBlock: (Int) -> Unit): Engine.MossRef {
+    fun open(root: File, g: MossGen, eng: File, pics: List<Pic>, bank: Bank, set: List<Pair<File, Float>>, enc: File, free: Long, full: (Long, Long) -> Nothing,
+             stopped: () -> Boolean, log: (String) -> Unit, onRef: (Int, Int) -> Unit = { _, _ -> }, onBlock: (Int, Int) -> Unit = { _, _ -> }): Engine.MossRef {
+        require(pics.size in 1..MAX_REFS) { "1 to $MAX_REFS reference pictures" }
+        require(has(root, bank)) { "the ${bank.id} part of the SnapRef adapter is not installed" }
+        cache(root).mkdirs()
         // in a folder of its own: beside the drawing set it would take that one's place in the engine's LoRA cache
-        val rs = LoraSet.write(File(dir(root), ".read_set.txt"), set + (File(dir(root), "read") to 1f))
-        val w0 = File(eng, "weights_b0.f16")
-        val md = MessageDigest.getInstance("SHA-256"); val bb = java.nio.ByteBuffer.allocate(4 * (pic.px.size + pic.keep.size))
-        pic.px.forEach { bb.putInt(it) }; pic.keep.forEach { bb.putInt(it) }; md.update(bb.array())
-        md.update("|${pic.w}x${pic.h}|${eng.absolutePath}|${w0.length()}|${w0.lastModified()}|${LoraSet.tag(rs)}".toByteArray())
-        val want = md.digest().joinToString("") { "%02x".format(it) }
-        if (runCatching { key(root).readText() }.getOrNull() == want) Engine.openMossRef(kv(root), draw(root))?.let { log("  reference: the one read before, ${pic.keep.size} tokens"); return it }
-        val had = kv(root).length(); forget(root)
-        val need = 42L * 2 * MossGen.rows(pic.keep.size) * MossGen.D * 2
-        if (free + had < need + ROOM) full(need + ROOM, free + had)
+        val rs = LoraSet.write(File(dir(root), ".read_set_${bank.id}.txt"), set + (readDir(root, bank) to 1f))
+        val w0 = File(eng, "weights_b0.f16"); val drawF = draw(root, bank); val roleF = roleFile(root, bank)
+        val stamp = "|${eng.absolutePath}|${w0.length()}|${w0.lastModified()}|${LoraSet.tag(rs)}|${bank.id}|${roleF.length()}|${roleF.lastModified()}|${drawF.length()}|${drawF.lastModified()}"
+        fun keyOf(pic: Pic): String {
+            val md = MessageDigest.getInstance("SHA-256"); val bb = java.nio.ByteBuffer.allocate(4 * (pic.px.size + pic.keep.size))
+            pic.px.forEach { bb.putInt(it) }; pic.keep.forEach { bb.putInt(it) }; md.update(bb.array())
+            md.update("|${pic.w}x${pic.h}$stamp".toByteArray()); return hex(md.digest())
+        }
+        val keys = pics.map { keyOf(it) }
+        var avail = free
+        for (i in pics.indices) {
+            val pic = pics[i]; val kf = key(root, i); val vf = kv(root, i)
+            if (kf.isFile && vf.isFile && runCatching { kf.readText() }.getOrNull() == keys[i]) continue
+            kf.delete(); val part = File(cache(root), vf.name + ".part")
+            val had = (if (vf.isFile) vf.length() else 0L) + (if (part.isFile) part.length() else 0L); vf.delete(); part.delete(); avail += had
+            // the engine writes its own .part beside the file and renames it: both exist for a moment
+            val need = MossRefKv.fileSize(pic.keep.size); val room = 2 * need + SLACK
+            if (avail < room) full(room, avail)
+            avail -= need
+            onRef(i, pics.size)
+            val t0 = System.currentTimeMillis()
+            val lat = KleinGen.encodeStart(Bitmap.createBitmap(pic.px, pic.w, pic.h, Bitmap.Config.ARGB_8888), enc, pic.w, pic.h, log) ?: error("the reference picture could not be encoded")
+            val roleBytes = roleF.readBytes(); require(roleBytes.size >= MossGen.D * 4) { "the ${bank.id} role vector is damaged (${roleBytes.size} bytes): prepare the reference files again" }
+            val rb = java.nio.ByteBuffer.wrap(roleBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN); val role = FloatArray(MossGen.D) { rb.getFloat(it * 4) }
+            val r = g.readRef(lat, pic.rh, pic.rw, pic.keep, role, rs, drawF, vf, { b -> onBlock(i, b) })
+            if (r == null) { vf.delete(); if (stopped()) throw InterruptedException("stopped"); error("the reference picture ${i + 1} could not be read" + Engine.lastErr().let { if (it.isEmpty()) "" else " ($it)" }) }
+            r.close()
+            kf.writeText(keys[i])
+            log("  reference ${i + 1}/${pics.size}: ${pic.w}x${pic.h}, ${pic.keep.size} of ${pic.rh * pic.rw} tokens kept, ${vf.length() shr 20} MB · ${(System.currentTimeMillis() - t0) / 1000.0}s")
+        }
+        val open = { f: File -> Engine.openMossRef(f, drawF) }
+        if (pics.size == 1) return open(kv(root, 0)) ?: error("the reference picture could not be opened (${Engine.lastErr()})")
+        val want = keys.joinToString("|")
+        val mf = merged(root); val mk = mergedKey(root)
+        if (mk.isFile && mf.isFile && runCatching { mk.readText() }.getOrNull() == want) open(mf)?.let { log("  reference: ${pics.size} pictures joined, the join kept from before"); return it }
+        mk.delete(); val had = if (mf.isFile) mf.length() else 0L; mf.delete(); avail += had
+        val total = pics.sumOf { it.keep.size }
+        val need = MossRefKv.fileSize(total); val room = need + SLACK
+        if (avail < room) full(room, avail)
         val t0 = System.currentTimeMillis()
-        val lat = KleinGen.encodeStart(Bitmap.createBitmap(pic.px, pic.w, pic.h, Bitmap.Config.ARGB_8888), enc, pic.w, pic.h, log) ?: error("the reference picture could not be encoded")
-        val rb = java.nio.ByteBuffer.wrap(File(dir(root), "role.f32").readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN); val role = FloatArray(MossGen.D) { rb.getFloat(it * 4) }
-        val r = g.readRef(lat, pic.rh, pic.rw, pic.keep, role, rs, draw(root), kv(root), onBlock)
-        if (r == null) { forget(root); if (stopped()) throw InterruptedException("stopped"); error("the reference picture could not be read" + Engine.lastErr().let { if (it.isEmpty()) "" else " ($it)" }) }
-        key(root).writeText(want)
-        log("  reference: ${pic.w}x${pic.h}, ${pic.keep.size} of ${pic.rh * pic.rw} tokens kept, ${kv(root).length() shr 20} MB · ${(System.currentTimeMillis() - t0) / 1000.0}s")
-        return r
+        log("  reference: joining ${pics.size} pictures, ${total} tokens, ${need shr 20} MB")
+        MossRefKv.merge(pics.indices.map { kv(root, it) }, mf)
+        mk.writeText(want)
+        log("  reference: joined · ${(System.currentTimeMillis() - t0) / 1000.0}s")
+        return open(mf) ?: error("the joined reference could not be opened (${Engine.lastErr()})")
     }
-    private const val ROOM = 500L shl 20
+    private const val SLACK = 100L shl 20
 }

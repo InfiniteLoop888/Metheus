@@ -79,10 +79,12 @@ http://127.0.0.1:8081
 | `mask` | string | 可选，需同时给 `init_image`。局部重绘蒙版（PNG，白=重画、黑=保留，尺寸可不同于起始图，按同一铺满/适配规则放置） |
 | `denoise` / `denoise_strength` | int / number | 可选。起始图重绘强度：`denoise` 0–100；`denoise_strength` 写 0–1 分率（0.6＝60%）或大于 2 的百分数；不传默认 60 |
 | `fit` | bool | 可选。仅 `init_image`：`true`＝扩图（把起始图缩进本次宽高内，其余区域重画）；默认 `false`（铺满裁切） |
-| `reference_image` | string | 可选。参考图 base64（同 `init_image` 格式）：MOSS 模型＝角色参考（SnapRef，读出角色再画进新场景）；其它可编辑模型（Klein/Mage-Flow 等）＝单张编辑参考图 |
-| `reference_mask` | string | 可选，仅 MOSS 角色参考：PNG 蒙版（白=保留该角色区域、黑=背景忽略保留），按 `reference_image` 同尺寸绘制 |
-| `reference_strength` | number | 可选，仅 MOSS 角色参考：参考强度，0–2 分率（1.0＝100%，App 界面档位 0.5–1.5）或大于 2 的百分数；默认 1.0 |
-| `reference_images` | array | 可选。编辑模型的 1–3 张参考图 base64 数组（Klein / Mage-Flow 等）；MOSS 模型取第一张作角色参考 |
+| `reference_image` | string | 可选。参考图 base64（同 `init_image` 格式）：MOSS 模型＝第 1 张参考图（SnapRef Moss v4：同一角色多视角 / 多人分别角色 / 只参考画风，见 `reference_mode`）；其它可编辑模型（Klein/Mage-Flow 等）＝单张编辑参考图 |
+| `reference_mask` | string | 可选，仅 MOSS 参考：第 1 张参考图的 PNG 蒙版（白=保留该角色区域、黑=背景忽略保留），按该参考图同尺寸绘制；`style` 模式下忽略 |
+| `reference_masks` | array | 可选，仅 MOSS 参考：与各参考图一一对应的蒙版 base64 数组（顺序同参考图：给了 `reference_image` 则第 0 项对应它，`reference_images[i]` 对应其后）；该项为空时退回 `reference_mask`（仅第 1 张） |
+| `reference_strength` | number | 可选，仅 MOSS 参考：参考强度，0–2 分率（1.0＝100%，App 界面档位 0.25–2.0）或大于 2 的百分数；默认 1.0，对本次所有参考图统一生效 |
+| `reference_images` | array | 可选。编辑模型的 1–3 张参考图 base64 数组（Klein / Mage-Flow 等）。MOSS 模型：第 2–4 张参考图（与 `reference_image` 按顺序合计最多 4 张） |
+| `reference_mode` | string | 可选，仅 MOSS：`character`（默认，同一角色的一张或多张视角图合并为一份参考）、`separate`（分别角色：每人一张，2 张以上生效，需要 v4 适配器的多人 bank）、`style`（整张图只提供画风，不用蒙版）。别名：`multi`/`multi_character` = `separate`；`reference_mode` 未给且 `multi_character: true` 时按 `separate` |
 
 尺寸写法优先级：**提示词里的比例**（需 App 端开关，见下）> `width`+`height` > `aspect_ratio` > `size` > App 当前分辨率。
 
@@ -126,7 +128,8 @@ curl -N -s -X POST http://127.0.0.1:8081/generate \
 }
 ```
 
-只给参考图、不给 `init_image` 时就是「角色参考生成」：App 用 SnapRef 读参考图后再画新图（MOSS 模型；首次调用需已下载 SnapRef 与 MOSS VAE 编码器，否则会返回错误说明）。
+只给参考图、不给 `init_image` 时就是「参考图生图」：App 用 SnapRef Moss v4 逐张读取参考图、把各张的 K/V 合并成一份联合参考后再画新图（MOSS 模型；首次调用需已在 App 的 MOSS 参考图框里下载 SnapRef 与 MOSS VAE 编码器，且是 v4 的三 bank（character / style / multi）转换，否则会返回错误说明）。
+说明：引擎每次只读一套适配器权重（一个 bank）；v4 节点的「Character & Style」「Mix」需要同时做两路独立读取，这里不支持，每张参考图的单独权重与 fidelity 也不支持。
 
 ## 4. 响应（SSE）
 
@@ -270,6 +273,6 @@ A local HTTP API for this fork: `http://127.0.0.1:8081` (configurable in Setting
 - `GET /status`, `GET /props`, `GET /last.png`
 - `POST /generate` with JSON `{prompt, steps?, seed?, width?, height?, size?, model?}` → SSE
   (`progress` / `complete` / `error`); only `prompt` is required, everything else falls back to the app's current settings
-- Optional image inputs (base64 or `data:` URL): `init_image` + `mask` + `denoise`/`denoise_strength` + `fit` (img2img / inpaint / outpaint), `reference_image` + `reference_mask` + `reference_strength` (MOSS SnapRef character reference, or one edit reference), `reference_images` (1–3 edit references for Klein/Mage-Flow). Request media is self-contained: the app's on-screen start/reference pictures are neither used nor modified
+- Optional image inputs (base64 or `data:` URL): `init_image` + `mask` + `denoise`/`denoise_strength` + `fit` (img2img / inpaint / outpaint), `reference_image` / `reference_images` (MOSS: 1–4 SnapRef references; Klein/Mage-Flow: 1–3 edit references) + `reference_mask` / `reference_masks` + `reference_mode` (`character` same character / `separate` one per person / `style`) + `reference_strength`. Request media is self-contained: the app's on-screen start/reference pictures are neither used nor modified. MOSS reads one SnapRef bank per pass, so Character & Style / Mix (two simultaneous readers), per-card weights and fidelity are not available
 - `complete.image` is **raw RGB** (3 bytes per pixel, no alpha), like LocalDream; `/last.png` serves the PNG file
 - One generation at a time; the app must have been opened once and its process must be alive (enable the 1×1 keep-alive window)
