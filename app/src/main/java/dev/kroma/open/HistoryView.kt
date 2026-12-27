@@ -566,6 +566,7 @@ internal fun historyInfo(m: JSONObject): String {
         g.optDouble("text_encoder_s", -1.0).takeIf { it >= 0 }?.let { stage.add("编码 %.1fs".format(it)) }
         g.optInt("prompt_tokens", 0).takeIf { it > 0 }?.let { stage.add("${it} tokens") }
         g.optDouble("refiner_s", -1.0).takeIf { it >= 0 }?.let { stage.add("refiner %.1fs".format(it)) }
+        g.optDouble("ref_s", -1.0).takeIf { it >= 0 }?.let { stage.add("参考图 %.1fs".format(it)) }
         g.optDouble("dit_s", -1.0).takeIf { it >= 0 }?.let { stage.add("DiT %.1fs".format(it)) }
         g.optDouble("vae_s", -1.0).takeIf { it >= 0 }?.let { stage.add("VAE %.1fs".format(it)) }
         upS.takeIf { it > 0 }?.let { stage.add("放大 %.1fs".format(it)) }

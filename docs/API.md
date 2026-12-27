@@ -151,7 +151,7 @@ curl -N -s -X POST http://127.0.0.1:8081/generate \
 
 - **`image` 默认是裸 RGB**：每像素 3 字节，逐行排列，无 alpha、无行填充。1024×1024 对应 base64 长度约 4,194,304 字符。
 - 请求带 `"format":"jpeg"` 时 `image` 是 JPEG 的 base64（小约 10 倍），并带 `"img":"jpeg"`。
-- `generation_time_ms` 计到**图片写盘完成**；`app_seconds` / `text_encoder_s` / `refiner_s` / `dit_s` / `vae_s` / `prompt_tokens` 是与 App 图片信息面板同口径的阶段耗时（`hex.18+`）。
+- `generation_time_ms` 计到**图片写盘完成**；`app_seconds` / `text_encoder_s` / `refiner_s` / `reference_s` / `dit_s` / `vae_s` / `prompt_tokens` 是与 App 图片信息面板同口径的阶段耗时（`hex.18+`）。
 
 ### error
 

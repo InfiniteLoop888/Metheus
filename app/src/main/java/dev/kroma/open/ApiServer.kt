@@ -35,7 +35,7 @@ object ApiServer {
     @Volatile var port = DEFAULT_PORT
     @Volatile var running = false
     @Volatile private var doneAt = 0L      // 图片写盘完成的时刻：generation_time_ms 计到这里（不含收尾/传输）
-    @Volatile private var genInfo: String? = null   // 本张的阶段耗时（GenStats：text/refiner/dit/vae），complete 事件带给脚本
+    @Volatile private var genInfo: String? = null   // 本张的阶段耗时（GenStats：text/refiner/ref/dit/vae），complete 事件带给脚本
 
     /** 当前接口任务（null = 空闲）。只允许一个，和界面生成共用同一把锁（activity.running） */
     @Volatile private var active: MainActivity.Job? = null
@@ -286,6 +286,7 @@ object ApiServer {
                             g.optDouble("seconds", -1.0).takeIf { it >= 0 }?.let { append(",\"app_seconds\":$it") }
                             g.optDouble("text_encoder_s", -1.0).takeIf { it >= 0 }?.let { append(",\"text_encoder_s\":$it") }
                             g.optDouble("refiner_s", -1.0).takeIf { it >= 0 }?.let { append(",\"refiner_s\":$it") }
+                            g.optDouble("ref_s", -1.0).takeIf { it >= 0 }?.let { append(",\"reference_s\":$it") }
                             g.optDouble("dit_s", -1.0).takeIf { it >= 0 }?.let { append(",\"dit_s\":$it") }
                             g.optDouble("vae_s", -1.0).takeIf { it >= 0 }?.let { append(",\"vae_s\":$it") }
                             g.optInt("prompt_tokens", 0).takeIf { it > 0 }?.let { append(",\"prompt_tokens\":$it") }

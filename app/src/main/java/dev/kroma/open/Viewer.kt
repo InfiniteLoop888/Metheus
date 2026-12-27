@@ -212,6 +212,7 @@ internal fun pictureInfo(meta: String?): String {
     m.optJSONObject("gen")?.let { g ->
         val sec = g.optDouble("seconds", -1.0)
         if (sec >= 0) { val t = Math.round(sec * 10); val s = t / 10; out.add(tr(R.string.info_made_in_s).format(if (s >= 60) "${s / 60}:%02d.%d".format(s % 60, t % 10) else "$s.${t % 10}s")) }
+        g.optDouble("ref_s", -1.0).takeIf { it >= 0 }?.let { out.add(tr(R.string.info_ref_load_s).format("%.1fs".format(it))) }
         if (g.has("battery_start_c")) {
             val a = g.optDouble("battery_start_c"); val b = g.optDouble("battery_end_c")
             out.add(tr(R.string.info_battery).format(a, b, b - a, g.optDouble("battery_avg_c")))

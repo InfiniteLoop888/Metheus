@@ -587,9 +587,11 @@ internal fun MainActivity.makeMoss(root: File, prompt: String, steps0: Int, seed
             if (mode == "style" && bank != SnapRef.Bank.STYLE) Logs.add("reference: style needs the style bank of the adapter; read as one character instead")
             refUsed = refStrength(); g.refStrength = refUsed / 100f
             Logs.add("reference: ${refP.size} picture(s), mode $mode, bank ${bank.id}, strength $refUsed%")
+            val tRef = System.currentTimeMillis()
             g.ref = SnapRef.open(root, g, eng, refP, bank, set, enc!!, models.freeBytes(), { need, free -> error(tr(R.string.moss_ref_no_room, gb(need), gb(free))) }, { stopRequested }, { Logs.add(it) },
                 onRef = { i, n -> if (!stopRequested) status(tr(R.string.moss_ref_reading_n, i + 1, n, 0)) },
                 onBlock = { i, b -> if (!stopRequested) status(tr(R.string.moss_ref_reading_n, i + 1, refP.size, b * 100 / nb)) })
+            GenStats.stage("ref", System.currentTimeMillis() - tRef)
             if (stopRequested) throw InterruptedException("stopped")
         }
         // img2img, inpaint, outpaint: as Krea 2's and Anima's (generate), through FLUX.2's VAE encoder
@@ -604,8 +606,8 @@ internal fun MainActivity.makeMoss(root: File, prompt: String, steps0: Int, seed
             tune.cfg.toFloat(), { stopRequested }, preview, ready?.latent, from, mask, onStep,
             refineKey = pids.joinToString(","), negRefineKey = if (tune.usesCfg) nids.joinToString(",") else null)
     }
-    // DiT = 纯去噪步耗时：从"准备起点"里扣掉文本编码与 refiner（两者已单列，显示口径互斥相加=总时长）
-    GenStats.stage("dit", System.currentTimeMillis() - tFlow - GenStats.teMs - GenStats.refinerMs)
+    // DiT = 纯去噪步耗时：从"准备起点"里扣掉文本编码、refiner 与参考图读取（三者已单列，显示口径互斥相加=总时长）
+    GenStats.stage("dit", System.currentTimeMillis() - tFlow - GenStats.teMs - GenStats.refinerMs - GenStats.refMs)
     if (stopRequested) { status(tr(R.string.stopped)); return false }
     status(tr(R.string.decoding))
     val tVae = System.currentTimeMillis()

@@ -422,6 +422,7 @@
     <string name="info_seed_d" formatted="false">"Seed %d"</string>
     <string name="info_made_in_s" formatted="false">"Made in %s"</string>
     <string name="info_battery" formatted="false">"Battery %.1f → %.1f°C (%+.1f), average %.1f°C"</string>
+    <string name="info_ref_load_s" formatted="false">"Reference load %s"</string>
     <string name="translation_only_from">"Translation works from Korean, Japanese, Chinese, Russian, French, German and Spanish into English. In other languages, write the prompt in English."</string>
     <string name="opt_light">"Light mode"</string>
     <string name="trial_anima_first">"Trial support on this chip. Try Anima first: if Anima fails here, the other models will not work either."</string>
