@@ -887,6 +887,7 @@ object LoraImport {
         fun up(x: FloatArray, a: Int, z: Int, full: Int) = if (a == 0 && z == full) x else FloatArray(x.size / full * (z - a)) { x[it / (z - a) * full + a + it % (z - a)] }
 
         File(dir, SnapRef.VERSION_FILE).delete()
+        SnapRef.forgetDir(dir)          // reads of an older conversion no longer match
         val banks = SnapRef.Bank.values()
         for (k in banks) { File(dir, k.drawFile).delete(); File(dir, k.roleFile).delete(); File(dir, k.readDir).deleteRecursively() }
         for (k in banks) File(dir, k.readDir).mkdirs()
@@ -916,15 +917,19 @@ object LoraImport {
         if (two) roleChar.copyTo(File(dir, SnapRef.Bank.STYLE.roleFile), overwrite = true)
         if (multi) role("multi.role", File(dir, SnapRef.Bank.MULTI.roleFile))
         for (k in banks) if (File(dir, k.roleFile).isFile) File(dir, k.readDir).resolve("info.json").writeText(info)
-        fun drawing(to: File, srcPrefix: String, r: Int, sc: Float, lam: String) { val tmp = File(dir, to.name + ".tmp")
+        // the drawing tensors are stored at [full] ranks (the style's: v4's character is their first [r] ranks, as the official character view)
+        fun drawing(to: File, srcPrefix: String, r: Int, sc: Float, lam: String, full: Int = r) { val tmp = File(dir, to.name + ".tmp")
             tmp.outputStream().buffered(1 shl 20).use { o ->
                 val head = ByteBuffer.allocate(32 + nb * h * 4).order(ByteOrder.LITTLE_ENDIAN)
                 intArrayOf(0x46524E53, 1, nb, d, h, r, 0, 0).forEach { head.putInt(it) }; t(lam, nb, h).forEach { head.putFloat(it) }; o.write(head.array())
                 fun put(x: FloatArray, s: Float) { val bb = ByteBuffer.allocate(x.size * 2).order(ByteOrder.LITTLE_ENDIAN); for (v in x) bb.putShort(half(v * s)); o.write(bb.array()) }
-                for (i in 0 until nb) for (m in listOf("q", "o")) { put(t("$srcPrefix.layers.$i.$m.A", r, d), 1f); put(t("$srcPrefix.layers.$i.$m.B", d, r), sc) }
+                for (i in 0 until nb) for (m in listOf("q", "o")) {
+                    put(down(t("$srcPrefix.layers.$i.$m.A", full, d), d, 0, r, full), 1f)
+                    put(up(t("$srcPrefix.layers.$i.$m.B", d, full), 0, r, full), sc)
+                }
             }
             if (!tmp.renameTo(to)) error("could not move ${to.name} into place") }
-        drawing(File(dir, SnapRef.Bank.CHAR.drawFile), "draw", cr, scale, if (two) "character.lam" else "lam")
+        drawing(File(dir, SnapRef.Bank.CHAR.drawFile), "draw", cr, scale, if (two) "character.lam" else "lam", rank)
         if (two) drawing(File(dir, SnapRef.Bank.STYLE.drawFile), "draw", rank, scale, "lam")
         if (multi) drawing(File(dir, SnapRef.Bank.MULTI.drawFile), "multi.draw", mRank, mScale, "multi.lam")
         File(dir, SnapRef.VERSION_FILE).writeText("2")

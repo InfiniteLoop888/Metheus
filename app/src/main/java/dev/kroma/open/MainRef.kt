@@ -114,7 +114,7 @@ private fun MainActivity.mossEncoder(): List<Models.Item> =
 /** the adapter is fetched the first time a reference is asked for: what it is and its size first */
 private fun MainActivity.refAskFiles() {
     val enc = ((mossEncoder().sumOf { it.size } + 999_999) / 1_000_000).toInt()
-    AlertDialog.Builder(this).setTitle(tr(R.string.moss_ref_storage)).setMessage(tr(R.string.moss_ref_about, SnapRef.MB) + "\n\n" + tr(R.string.moss_ref_size) + if (enc > 0) "\n\n+ MOSS-Image VAE encoder: $enc MB" else "")
+    AlertDialog.Builder(this).setTitle(tr(R.string.moss_ref_storage)).setMessage(tr(R.string.moss_ref_about, SnapRef.MB) + "\n\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache) + if (enc > 0) "\n\n+ MOSS-Image VAE encoder: $enc MB" else "")
         .setPositiveButton(tr(R.string.download, "${SnapRef.MB + enc} MB")) { _, _ -> refDownload() }.setNegativeButton(tr(R.string.cancel), null).show()
 }
 

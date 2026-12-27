@@ -550,6 +550,7 @@
     <string name="moss_ref_too_many">"最多还能再加 %1$d 张参考图，多余的已忽略。"</string>
     <string name="moss_ref_unreadable">"无法打开参考图 %1$s。"</string>
     <string name="moss_ref_size">"之后手机上会保留约 1.8 GB 的转换文件（角色、画风、多人三套权重）。"</string>
+    <string name="moss_ref_cache">"每张参考图读取后都会缓存（每张最多约 1 GB），不再使用的会在下次出图时清理。"</string>
     <string name="moss_ref_api_note">"API 任务：%1$d 张参考图，模式 %2$s"</string>
     <string name="tool_add">"添加"</string>
     <string name="tool_remove">"移除"</string>

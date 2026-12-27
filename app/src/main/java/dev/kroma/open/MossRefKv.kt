@@ -54,34 +54,26 @@ internal object MossRefKv {
         return Head(nKeep, rows, off)
     }
 
-    /** start of the 32 x 32 block of head [h], row tile [t], dimension group [j] in the K layout */
-    private fun kBlock(h: Int, t: Int, j: Int, nt: Int) = ((h * nt + t) * 4 + j) * BLOCK
-    /** start of the 32 x 32 block of head [h], row tile [t], dimension group [j] in the V layout */
-    private fun vBlock(h: Int, j: Int, t: Int, rows: Int) = h * rows * HEAD_DIM + j * rows * 32 + t * BLOCK
-
-    /** one row of K from [s] (rows [sm]) to [d] (rows [dm]): its 32-float groups, each 32 x 32 block's half of the row copied as 32 contiguous fp16 */
-    internal fun copyKRow(s: ShortArray, sm: Int, sr: Int, d: ShortArray, dm: Int, dr: Int) {
-        val snt = sm / 32; val dnt = dm / 32
-        val st = sr / 32; val dt = dr / 32
+    /**
+     * one row of K from one head's buffer [s] (rows of 128 values) to [d]'s: its four 32-value groups, each a 32 x 32 block's half of
+     * the row, moved as 32 contiguous fp16. Within a head the K layout is (row tile * 4 + group) * 1024 + 64 * (row_in_tile / 2) + ...
+     */
+    internal fun copyKRow(s: ShortArray, sr: Int, d: ShortArray, dr: Int) {
         val sIn = 64 * ((sr % 32) shr 1) + (sr and 1); val dIn = 64 * ((dr % 32) shr 1) + (dr and 1)
-        for (h in 0 until HEADS) for (j in 0 until 4) {
-            val sb = kBlock(h, st, j, snt) + sIn; val db = kBlock(h, dt, j, dnt) + dIn
-            var c = 0; while (c < 32) { d[db + 2 * c] = s[sb + 2 * c]; c++ }
-        }
+        val sb = (sr / 32) * 4 * BLOCK + sIn; val db = (dr / 32) * 4 * BLOCK + dIn
+        for (j in 0 until 4) { var c = 0; while (c < 32) { d[db + j * BLOCK + 2 * c] = s[sb + j * BLOCK + 2 * c]; c++ } }
     }
+    /** one row of V from one head's buffer [s] ([sm] rows) to [d]'s ([dm] rows): the V layout keeps each group's rows together */
     internal fun copyVRow(s: ShortArray, sm: Int, sr: Int, d: ShortArray, dm: Int, dr: Int) {
-        val st = sr / 32; val dt = dr / 32
         val sIn = 64 * ((sr % 32) shr 1) + (sr and 1); val dIn = 64 * ((dr % 32) shr 1) + (dr and 1)
-        for (h in 0 until HEADS) for (j in 0 until 4) {
-            val sb = vBlock(h, j, st, sm) + sIn; val db = vBlock(h, j, dt, dm) + dIn
-            var c = 0; while (c < 32) { d[db + 2 * c] = s[sb + 2 * c]; c++ }
-        }
+        val sb = (sr / 32) * BLOCK + sIn; val db = (dr / 32) * BLOCK + dIn
+        for (j in 0 until 4) { var c = 0; while (c < 32) { d[db + j * dm * 32 + 2 * c] = s[sb + j * sm * 32 + 2 * c]; c++ } }
     }
 
     /**
      * [srcs] joined into [out]: all their kept rows, in order, with their positions, at [out].part and renamed when complete (so an
-     * interrupted join leaves no [out] behind). With a single file the rows are moved over as they are, and the result equals it.
-     * Every buffer is allocated once and reused for all 42 blocks: four full-size references are a few hundred MB of arrays.
+     * interrupted join leaves no [out] behind). Every layer is moved one head at a time: in both layouts a head's K (and its V) is one
+     * contiguous run of rows x 128 values, so the buffers are a few MB even for four full-size references.
      */
     fun merge(srcs: List<File>, out: File) {
         require(srcs.isNotEmpty())
@@ -101,30 +93,38 @@ internal object MossRefKv {
             if (pad > 0) o.write(ByteArray(pad.toInt()))
             val src = srcs.map { RandomAccessFile(it, "r") }
             try {
-                val dstK = ShortArray(R * D); val dstV = ShortArray(R * D)
-                val outK = ByteBuffer.wrap(ByteArray(R * D * 2)).order(ByteOrder.LITTLE_ENDIAN); val outV = ByteBuffer.wrap(ByteArray(R * D * 2)).order(ByteOrder.LITTLE_ENDIAN)
+                val headShorts = R * HEAD_DIM
+                val dstK = ShortArray(headShorts); val dstV = ShortArray(headShorts)
+                val outK = ByteBuffer.allocate(headShorts * 2).order(ByteOrder.LITTLE_ENDIAN)
+                val outV = ByteBuffer.allocate(headShorts * 2).order(ByteOrder.LITTLE_ENDIAN)
                 val maxM = heads.maxOf { it.rows }
-                val buf = ByteArray(maxM * D * 2)
-                val sK = ShortArray(maxM * D); val sV = ShortArray(maxM * D)
+                val buf = ByteArray(maxM * HEAD_DIM * 2)
+                val sK = ShortArray(maxM * HEAD_DIM); val sV = ShortArray(maxM * HEAD_DIM)
+                val layerR = layerBytes(R); val headR = R.toLong() * HEAD_DIM * 2
                 for (l in 0 until NB) {
-                    Arrays.fill(dstK, 0); Arrays.fill(dstV, 0)
-                    var row = 0
-                    for (i in srcs.indices) {
-                        val hd = heads[i]; val m = hd.rows
-                        src[i].seek(hd.dataOff + l.toLong() * layerBytes(m))
-                        src[i].readFully(buf, 0, m * D * 2)
-                        ByteBuffer.wrap(buf, 0, m * D * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(sK, 0, m * D)
-                        src[i].readFully(buf, 0, m * D * 2)
-                        ByteBuffer.wrap(buf, 0, m * D * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(sV, 0, m * D)
-                        for (r in 0 until hd.nKeep) {
-                            copyKRow(sK, m, r, dstK, R, row + r)
-                            copyVRow(sV, m, r, dstV, R, row + r)
+                    val base = off + l.toLong() * layerR
+                    for (h in 0 until HEADS) {
+                        Arrays.fill(dstK, 0); Arrays.fill(dstV, 0)
+                        var row = 0
+                        for (i in srcs.indices) {
+                            val hd = heads[i]; val m = hd.rows
+                            val kOff = hd.dataOff + l.toLong() * layerBytes(m) + h.toLong() * m * HEAD_DIM * 2
+                            src[i].seek(kOff); src[i].readFully(buf, 0, m * HEAD_DIM * 2)
+                            ByteBuffer.wrap(buf, 0, m * HEAD_DIM * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(sK, 0, m * HEAD_DIM)
+                            src[i].seek(kOff + layerBytes(m)); src[i].readFully(buf, 0, m * HEAD_DIM * 2)
+                            ByteBuffer.wrap(buf, 0, m * HEAD_DIM * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(sV, 0, m * HEAD_DIM)
+                            for (r in 0 until hd.nKeep) {
+                                copyKRow(sK, r, dstK, row + r)
+                                copyVRow(sV, m, r, dstV, R, row + r)
+                            }
+                            row += hd.nKeep
                         }
-                        row += hd.nKeep
+                        outK.clear(); outK.asShortBuffer().put(dstK)
+                        outV.clear(); outV.asShortBuffer().put(dstV)
+                        val at = base + h * headR
+                        o.seek(at); o.write(outK.array())
+                        o.seek(at + layerR); o.write(outV.array())
                     }
-                    outK.clear(); outK.asShortBuffer().put(dstK)
-                    outV.clear(); outV.asShortBuffer().put(dstV)
-                    o.seek(off + l.toLong() * layerBytes(R)); o.write(outK.array()); o.write(outV.array())
                 }
             } finally { src.forEach { it.close() } }
         }

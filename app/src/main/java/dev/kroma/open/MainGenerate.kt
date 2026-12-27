@@ -178,6 +178,7 @@ internal fun MainActivity.generate(jobs: List<Job>) {
     }
     thread {
         var made = 0
+        var failMsg: String? = null     // why the run made nothing: the API's error event carries it
         // an Anima generator serves the pictures of a run for as long as they share size and LoRA: see AnimaGen.close
         var agKept: AnimaGen? = null; var agKey = ""
         var lastTRun = 0L
@@ -320,16 +321,18 @@ internal fun MainActivity.generate(jobs: List<Job>) {
             }
             scoutTake()
         } catch (e: InterruptedException) {
+            failMsg = "stopped"
             status(tr(R.string.stopped))
         } catch (e: Throwable) {
-            if (stopRequested) { Logs.add("stopped: ${e.message}"); status(tr(R.string.stopped)); return@thread }
+            if (stopRequested) { failMsg = "stopped"; Logs.add("stopped: ${e.message}"); status(tr(R.string.stopped)); return@thread }
+            failMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
             Logs.add("ERROR ${e.stackTraceToString().take(3000)}")
             status(tr(R.string.error) + (e.message ?: e.javaClass.simpleName) + tr(R.string.nsettings_send_the_log))
         } finally {
             agKept?.close(); Engine.dropBaked(); Engine.vdecDrop(); Logs.diagEnd(); GenStats.stop(); runPromptRaw = null; runLoras = null
             Advanced.runSampler = null; Advanced.runScheduler = null; Advanced.runCfg = null; Advanced.runNegative = null
             // a picture asked for over the local API: answered (the picture, or why there is none: stopped, filtered, an error)
-            ApiServer.finish(made > 0, null)   // mod: 接口任务在这里收尾
+            ApiServer.finish(made > 0, failMsg ?: if (stopRequested) "stopped" else null)   // mod: 接口任务在这里收尾
             apiMedia = null
             GenService.stop(this, if (made > 0) tr(if (prefs.getBoolean("auto_save", false)) R.string.picture_s_saved else R.string.picture_s_ready, made) else null)
             runOnUiThread { val then = afterRun; afterRun = null

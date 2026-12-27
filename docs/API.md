@@ -81,12 +81,12 @@ http://127.0.0.1:8081
 | `fit` | bool | 可选。仅 `init_image`：`true`＝扩图（把起始图缩进本次宽高内，其余区域重画）；默认 `false`（铺满裁切） |
 | `reference_image` | string | 可选。参考图 base64（同 `init_image` 格式）：MOSS 模型＝第 1 张参考图（SnapRef Moss v4：同一角色多视角 / 多人分别角色 / 只参考画风，见 `reference_mode`）；其它可编辑模型（Klein/Mage-Flow 等）＝单张编辑参考图 |
 | `reference_mask` | string | 可选，仅 MOSS 参考：第 1 张参考图的 PNG 蒙版（白=保留该角色区域、黑=背景忽略保留），按该参考图同尺寸绘制；`style` 模式下忽略 |
-| `reference_masks` | array | 可选，仅 MOSS 参考：与各参考图一一对应的蒙版 base64 数组（顺序同参考图：给了 `reference_image` 则第 0 项对应它，`reference_images[i]` 对应其后）；该项为空时退回 `reference_mask`（仅第 1 张） |
+| `reference_masks` | array | 可选，仅 MOSS 参考：与各参考图一一对应的蒙版 base64 数组（顺序同参考图：给了 `reference_image` 则第 0 项对应它，`reference_images[i]` 对应其后）；该项为 `null` 或空字符串时退回 `reference_mask`（仅第 1 张） |
 | `reference_strength` | number | 可选，仅 MOSS 参考：参考强度，0–2 分率（1.0＝100%，App 界面档位 0.25–2.0）或大于 2 的百分数；默认 1.0，对本次所有参考图统一生效 |
 | `reference_images` | array | 可选。编辑模型的 1–3 张参考图 base64 数组（Klein / Mage-Flow 等）。MOSS 模型：第 2–4 张参考图（与 `reference_image` 按顺序合计最多 4 张） |
 | `reference_mode` | string | 可选，仅 MOSS：`character`（默认，同一角色的一张或多张视角图合并为一份参考）、`separate`（分别角色：每人一张，2 张以上生效，需要 v4 适配器的多人 bank）、`style`（整张图只提供画风，不用蒙版）。别名：`multi`/`multi_character` = `separate`；`reference_mode` 未给且 `multi_character: true` 时按 `separate` |
 
-尺寸写法优先级：**提示词里的比例**（需 App 端开关，见下）> `width`+`height` > `aspect_ratio` > `size` > App 当前分辨率。
+尺寸写法优先级：`width`+`height` > **提示词里的比例**（需 App 端开关，见下）> `size` > `aspect_ratio` > App 当前分辨率。同时给了 `width` 和 `height` 时以它们为准。
 
 **媒体字段是请求自包含的**：带 `init_image` / `reference_image` / `reference_images` 的请求只使用请求里的图（写入 `cache/api_media/` 临时文件）；**不会**继承 App 界面上当前选的起始图或参考图，未带这些字段的请求也不会用到界面上的图。`hex_minimal` 同样可以携带参考图字段。单张图解码后上限 12 MB（整请求上限 32 MB）；`reference_image` / `reference_images` 建议先压到 ≤1024 长边 JPEG。
 
@@ -128,7 +128,7 @@ curl -N -s -X POST http://127.0.0.1:8081/generate \
 }
 ```
 
-只给参考图、不给 `init_image` 时就是「参考图生图」：App 用 SnapRef Moss v4 逐张读取参考图、把各张的 K/V 合并成一份联合参考后再画新图（MOSS 模型；首次调用需已在 App 的 MOSS 参考图框里下载 SnapRef 与 MOSS VAE 编码器，且是 v4 的三 bank（character / style / multi）转换，否则会返回错误说明）。
+只给参考图、不给 `init_image` 时就是「参考图生图」：App 用 SnapRef Moss v4 逐张读取参考图、把各张的 K/V 合并成一份联合参考后再画新图（MOSS 模型；首次调用需已在 App 的 MOSS 参考图框里下载 SnapRef 与 MOSS VAE 编码器，且是 v4 的三 bank（character / style / multi）转换，否则会返回错误说明）。读取结果缓存在 App 缓存目录的 `moss_bundle/snapref/cache/` 下，按图片内容、模型、LoRA 与 bank 命名，同一张图再次使用不再重复读取；每张最多约 1 GB，本次用不到的缓存会在下一次生成时清掉。
 说明：引擎每次只读一套适配器权重（一个 bank）；v4 节点的「Character & Style」「Mix」需要同时做两路独立读取，这里不支持，每张参考图的单独权重与 fidelity 也不支持。
 
 ## 4. 响应（SSE）
@@ -158,6 +158,8 @@ curl -N -s -X POST http://127.0.0.1:8081/generate \
 ```json
 {"type":"error","message":"..."}
 ```
+
+生成过程中的失败（参考图读取失败、空间不足、模型文件缺失等）会把原因写进 `message`；没有具体原因时是 `generation failed`。被停止时是 `stopped`。
 
 ## 5. 示例代码
 
@@ -238,7 +240,7 @@ for (;;) {
 
 **同一时间只画一张**：接口与界面生成共用一把锁，但同时到达的 `/generate` 请求不再直接报错，而是**先来先到排队**（小手机正文生图一轮会同时发多张）：
 
-- 请求先解析（坏请求 / 空提示词 / 参考文件缺失立即返回 `error`，不占排队位置）；能解析的领号排队，轮到它、且没有接口任务或界面生成在跑时才开始画；
+- 请求先解析（坏请求 / 空提示词 / 参考文件缺失立即返回 `error`，不占排队位置）；能解析的领号排队，轮到它、且没有接口任务或界面生成在跑时才开始画；排队最多等 30 分钟，超时返回 `{"type":"error","message":"timed out waiting in queue"}` 并离开队列；
 - 排队期间 HTTP 连接保持，约每秒收到一条 `progress` 心跳：
 
   ```json
@@ -248,7 +250,8 @@ for (;;) {
   `queued: true` 表示还在排队，`queue_position` 是它在等待队列里的位次（1 = 下一个就是它）。正式开画后仍是原来的 `progress`（不带 `queued`），随后 `complete` 或 `error`；
 - 最多 16 个请求同时等待，再多返回 `{"type":"error","message":"busy: 16 requests are already waiting"}`；
 - 每个请求的起始图 / 参考图 / 蒙版写在 `cache/api_media/q…/` 各自的目录里，排队与生成互不覆盖，请求结束后删除；
-- 界面正在生成时接口请求同样排队等它结束；单个请求排队后开始画的 30 分钟超时只结束连接，不打断仍在跑的生成。
+- 界面正在生成时接口请求同样排队等它结束；单个请求排队后开始画的 30 分钟超时只结束连接，不打断仍在跑的生成（媒体文件在那次生成收尾时删除）；
+- 客户端断开时（排队中）该请求会自动离开队列；已经开画后客户端断开不会打断生成。排队心跳只是保活，**不会延长客户端自己的总超时**：请把单次请求的超时设到 ≥30 分钟，或改成按收到事件重置的空闲超时。
 
 ## 7. 排错
 
@@ -258,6 +261,8 @@ for (;;) {
 | `Kroma is not running` | 界面被销毁/进程被回收，先打开 App |
 | `busy: … already waiting` | 排队已满（16 个在等），稍后再试 |
 | 一直无数据 | 模型加载中；排队中会有 `queued: true` 的 progress 心跳，客户端超时设长（≥30 分钟） |
+| `timed out waiting in queue` | 排队等满了 30 分钟（前面一直有生成在跑），稍后重试 |
+| `generation failed` | 生成失败且没有具体原因；有原因时 error 的 message 会直接写出（如参考图读取失败） |
 | 尺寸不对 | 超出模型限制时按 App 规则修正，以 `complete` 返回的宽高为准 |
 | 端口被占用 | 设置 → 接口端口，换一个 |
 
@@ -281,4 +286,4 @@ A local HTTP API for this fork: `http://127.0.0.1:8081` (configurable in Setting
   (`progress` / `complete` / `error`); only `prompt` is required, everything else falls back to the app's current settings
 - Optional image inputs (base64 or `data:` URL): `init_image` + `mask` + `denoise`/`denoise_strength` + `fit` (img2img / inpaint / outpaint), `reference_image` / `reference_images` (MOSS: 1–4 SnapRef references; Klein/Mage-Flow: 1–3 edit references) + `reference_mask` / `reference_masks` + `reference_mode` (`character` same character / `separate` one per person / `style`) + `reference_strength`. Request media is self-contained: the app's on-screen start/reference pictures are neither used nor modified. MOSS reads one SnapRef bank per pass, so Character & Style / Mix (two simultaneous readers), per-card weights and fidelity are not available
 - `complete.image` is **raw RGB** (3 bytes per pixel, no alpha), like LocalDream; `/last.png` serves the PNG file
-- One generation at a time; the app must have been opened once and its process must be alive (enable the 1×1 keep-alive window). Concurrent `/generate` requests queue first-come-first-served (up to 16 waiting): while queued the client gets `progress` heartbeats with `"queued":true,"queue_position":N` about once a second, then the normal progress events, `complete` or `error`
+- One generation at a time; the app must have been opened once and its process must be alive (enable the 1×1 keep-alive window). Concurrent `/generate` requests queue first-come-first-served (up to 16 waiting, at most 30 minutes of waiting): while queued the client gets `progress` heartbeats with `"queued":true,"queue_position":N` about once a second, then the normal progress events, `complete` or `error`. Heartbeats keep the connection alive but do not extend a client's own total timeout; use a timeout of 30 minutes or more, or an idle timeout reset on each event. Error messages carry the failure reason when there is one (reference unreadable, not enough space, stopped, ...), otherwise `generation failed`. Reference reads are cached by picture content, model, LoRAs and bank (up to about 1 GB per picture); caches not used by a pass are deleted at its start

@@ -3,6 +3,9 @@ package dev.kroma.open
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class MossRefKvTest {
     private fun kIdx(r: Int, d: Int, rows: Int): Int { val nt = rows / 32; val h = d / 128; val j = d % 128 / 32; val c = d % 32
@@ -24,20 +27,47 @@ class MossRefKvTest {
         }
     }
 
-    /** a kept row of one file lands on its row of the joined file, from a smaller padded layout to a larger one, whatever the row's parity */
-    @Test fun rowsAreCopiedBetweenLayouts() {
+    /** a kept row of one head (its rows x 128 block) lands on its row of the joined head, from a smaller padded layout to a larger one, whatever the row's parity */
+    @Test fun rowsAreCopiedBetweenHeadLayouts() {
         val sm = 64; val dm = 256
         val sK = ShortArray(sm * 3072); val sV = ShortArray(sm * 3072)
         fun valOf(r: Int, d: Int) = ((r * 3072 + d) % 30000 + 1).toShort()
         for (r in 0 until sm) for (d in 0 until 3072) { val v = valOf(r, d); sK[kIdx(r, d, sm)] = v; sV[vIdx(r, d, sm)] = v }
         val dK = ShortArray(dm * 3072); val dV = ShortArray(dm * 3072)
-        for (i in 0 until 5) { MossRefKv.copyKRow(sK, sm, 3 + i, dK, dm, 1 + i); MossRefKv.copyVRow(sV, sm, 3 + i, dV, dm, 1 + i) }
+        // copied head by head, as merge does: each head is one contiguous rows x 128 run in both layouts
+        for (h in 0 until 24) {
+            val sh = h * sm * 128; val dh = h * dm * 128
+            val sKHead = sK.copyOfRange(sh, sh + sm * 128); val sVHead = sV.copyOfRange(sh, sh + sm * 128)
+            val dKHead = ShortArray(dm * 128); val dVHead = ShortArray(dm * 128)
+            for (i in 0 until 5) { MossRefKv.copyKRow(sKHead, 3 + i, dKHead, 1 + i); MossRefKv.copyVRow(sVHead, sm, 3 + i, dVHead, dm, 1 + i) }
+            dKHead.copyInto(dK, dh, 0, dm * 128); dVHead.copyInto(dV, dh, 0, dm * 128)
+        }
         for (i in 0 until 5) for (d in 0 until 3072) {
             val want = valOf(3 + i, d)
             assertEquals(want, dK[kIdx(1 + i, d, dm)]); assertEquals(want, dV[vIdx(1 + i, d, dm)])
         }
         // the padding rows are empty
         for (d in 0 until 3072) { assertEquals(0, dK[kIdx(0, d, dm)].toInt()); assertEquals(0, dK[kIdx(6, d, dm)].toInt()); assertEquals(0, dV[vIdx(0, d, dm)].toInt()); assertEquals(0, dV[vIdx(6, d, dm)].toInt()) }
+    }
+
+    /** the reader takes a header of the engine's shape and refuses a file cut short */
+    @Test fun readHeadTakesTheEnginesHeaderAndRefusesATruncatedFile() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "metheus-mossrefkv-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val nKeep = 5; val rows = 256; val off = MossRefKv.dataOff(nKeep)
+            val f = File(dir, "a.kv")
+            RandomAccessFile(f, "rw").use { o ->
+                val hb = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN)
+                intArrayOf(MossRefKv.MAGIC, MossRefKv.VERSION, MossRefKv.NB, MossRefKv.D, MossRefKv.HEADS, nKeep, rows, 0).forEach { hb.putInt(it) }; hb.putLong(off)
+                o.write(hb.array()); o.setLength(off + MossRefKv.NB.toLong() * MossRefKv.layerBytes(rows))
+            }
+            val h = MossRefKv.readHead(f)
+            assertEquals(nKeep, h.nKeep); assertEquals(rows, h.rows); assertEquals(off, h.dataOff)
+            RandomAccessFile(f, "rw").use { it.setLength(it.length() - 1) }
+            var refused = false
+            try { MossRefKv.readHead(f) } catch (e: IllegalArgumentException) { refused = true }
+            assertTrue("a file one byte short must be refused", refused)
+        } finally { dir.deleteRecursively() }
     }
 
     @Test fun banksNeedTheirFiles() {

@@ -43,9 +43,12 @@ object ApiServer {
     @Volatile private var lastError: String? = null
     private var latch: CountDownLatch? = null
 
-    /** 同时到达的 /generate 请求先来先到排队（小手机正文生图一轮会同时发多张）：最多 [MAX_QUEUE] 个在等 */
+    /** 同时到达的 /generate 请求先来先到排队（小手机正文生图一轮会同时发多张）：最多 [MAX_QUEUE] 个在等，最多等 [QUEUE_WAIT_MS] */
     private const val MAX_QUEUE = 16
+    private const val QUEUE_WAIT_MS = 30 * 60 * 1000L
     private val queue = ApiFifo(MAX_QUEUE)
+    /** 超时断开后生成还在用媒体文件的目录：那次生成收尾调 [finish] 时再删 */
+    private val pendingDirs = java.util.Collections.synchronizedList(ArrayList<File>())
 
     /** 局域网开放：监听 0.0.0.0（同一 Wi-Fi 下别的设备也能连）；默认只监听 127.0.0.1 */
     @Volatile var lan = false
@@ -93,6 +96,7 @@ object ApiServer {
 
     /** 由 generate() 的 finally 调用 */
     fun finish(ok: Boolean, err: String?) {
+        synchronized(pendingDirs) { pendingDirs.forEach { runCatching { it.deleteRecursively() } }; pendingDirs.clear() }
         if (active == null) return
         Logs.add("api: job finished (${if (ok) "ok" else "failed: ${err ?: "no picture"}"})")
         lastError = err
@@ -119,7 +123,7 @@ object ApiServer {
                 if (h.isEmpty()) break
                 if (h.startsWith("Content-Length:", ignoreCase = true)) contentLength = h.substringAfter(':').trim().toIntOrNull() ?: 0
             }
-            val body = if (contentLength > 0) {
+            var body: ByteArray? = if (contentLength > 0) {
                 if (contentLength > MAX_BODY_BYTES) {
                     val b = "{\"type\":\"error\",\"message\":\"request too large\"}".toByteArray()
                     out.write(("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${b.size}\r\nConnection: close\r\n\r\n").toByteArray())
@@ -148,7 +152,8 @@ object ApiServer {
                 }
                 method == "POST" && path == "/generate" -> {
                     Logs.add("api: /generate received")
-                    generate(ctx, out, body)
+                    val ref = arrayOf(body); body = null      // hand the bytes over so this frame no longer holds them while queued
+                    generate(ctx, out, ref)
                 }
                 else -> {
                     out.write("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{\"error\":\"not found\"}".toByteArray())
@@ -171,7 +176,7 @@ object ApiServer {
         return "{\"model\":\"$model\",\"steps\":$st,\"width\":${act.sizeW},\"height\":${act.sizeH}}" 
     }
 
-    private fun generate(ctx: Context, out: BufferedOutputStream, body: ByteArray) {
+    private fun generate(ctx: Context, out: BufferedOutputStream, bodyRef: Array<ByteArray?>) {
         var got = MainActivity.instance
         if (got == null) {
             // 系统会回收后台的 Activity（进程和前台服务都还在）——以前这里直接拒绝且不留日志，
@@ -193,9 +198,10 @@ object ApiServer {
         var act: MainActivity = got ?: return
         // 本次请求自己的媒体目录（起始图/参考图/蒙版）：同时排队/生成的请求互不覆盖，结束时删掉
         val mediaDir = File(File(act.cacheDir, "api_media"), "q" + java.lang.Long.toString(System.nanoTime(), 36) + "-" + Thread.currentThread().id)
-        // 先解析请求：坏请求立刻报错，不占排队位置
-        val job = try { buildJob(act, JSONObject(String(body, Charsets.UTF_8)), mediaDir) }
+        // 先解析请求：坏请求立刻报错，不占排队位置；请求体可能带多张大图，解析完就放掉，排队期间不留在堆里
+        val job = try { buildJob(act, JSONObject(String(bodyRef[0] ?: ByteArray(0), Charsets.UTF_8)), mediaDir) }
         catch (e: Exception) { mediaDir.deleteRecursively(); Logs.add("api: bad request: ${e.message}"); sseError(out, "bad request: ${e.message}"); return }
+        finally { bodyRef[0] = null }
         if (job.prompt.isBlank()) { mediaDir.deleteRecursively(); Logs.add("api: rejected empty prompt"); sseError(out, "empty prompt"); return }
 
         // 同时到达的请求（小手机正文生图一轮会同时发多张）先来先到排队，一次只画一张；界面正在画也等它画完
@@ -205,10 +211,11 @@ object ApiServer {
         val tQueued = System.currentTimeMillis()
         try {
             var beat = 0L
-            // 轮到：队首、没有接口任务在画（active）、界面也没在画（act.running）；后两个条件可能在等的时候变化，所以轮询
-            while (!queue.tryAcquire(ticket) { active == null && !act.running }) {
+            // 轮到：队首、没有接口任务在画（active）、界面也没在画（读当前的界面实例：排队期间它可能被系统重建成另一个）；这几个条件随时在变，所以轮询
+            while (!queue.tryAcquire(ticket) { val live = MainActivity.instance ?: act; active == null && !live.running }) {
                 if (!running) { fail(out, head, "server stopped"); return }
                 val now = System.currentTimeMillis()
+                if (now - tQueued > QUEUE_WAIT_MS) { Logs.add("api: queue wait timed out after ${(now - tQueued) / 1000}s"); fail(out, head, "timed out waiting in queue"); return }
                 if (!head) { writeHead(out, "text/event-stream; charset=utf-8"); head = true; beat = 0L }
                 if (now - beat >= 1000L) {
                     beat = now
@@ -240,8 +247,9 @@ object ApiServer {
                 val pct = if (total > 0) (step * 100 / total).coerceIn(0, 99) else 0
                 runCatching { sse(out, """{"type":"progress","step":$step,"total_steps":$total,"percent":$pct}"""); out.flush() }
             }
-            if (latch?.count == 1L) {   // 超时：生成还在跑，媒体文件留给它（过期清理）
+            if (latch?.count == 1L) {   // 超时：生成还在跑，媒体文件留给它，等那次生成收尾（finish）再删
                 Logs.add("api: generation timed out")
+                pendingDirs.add(mediaDir)
                 runCatching { sse(out, """{"type":"error","message":"timeout after 30 minutes"}"""); out.flush() }
                 active = null
                 return
@@ -296,9 +304,11 @@ object ApiServer {
             Logs.add("api: handler error: ${e.message}")
             fail(out, head, e.message ?: "generation failed")
         } finally {
+            // 还没开画就失败（例如客户端在发响应头时已断开）：active 不能留着，否则后面的请求会一直以为有一张在画
+            if (!started && active === job) { active = null; latch?.countDown() }
             // 位置一直占到响应读完：下一个请求开始清 lastFile 等结果字段时，这个请求已经用完了它们
             if (held) queue.release() else queue.cancel(ticket)
-            if (!started || done) mediaDir.deleteRecursively()      // 超时/中断时生成还在用媒体文件，留给 6 小时过期清理
+            if (!started || done) mediaDir.deleteRecursively()      // 超时/中断时生成还在用媒体文件，由 finish 或 6 小时过期清理
         }
     }
 
@@ -412,7 +422,7 @@ object ApiServer {
             val mr = ArrayList<File>(); val mm = ArrayList<File?>()
             for (i in 0 until minOf(order.size, SnapRef.MAX_REFS)) {
                 mr.add(order[i])
-                val raw = masksArr?.opt(i) ?: if (i == 0) req.opt("reference_mask") else null
+                val raw = masksArr?.opt(i)?.takeIf { it is String && it.isNotBlank() } ?: if (i == 0) req.opt("reference_mask") else null
                 mm.add(decodeImage(act, raw, dir, "ref_mask${i + 1}.png"))
             }
             mossRefs = mr; mossMasks = mm; refFiles = emptyList()

@@ -554,6 +554,7 @@
     <string name="moss_ref_too_many">"Only %1$d more reference picture(s) fit; the rest were left out."</string>
     <string name="moss_ref_unreadable">"The reference picture %1$s could not be opened."</string>
     <string name="moss_ref_size">"After that the phone keeps about 1.8 GB of prepared files: the character, style and separate-characters banks of the adapter."</string>
+    <string name="moss_ref_cache">"Each reference picture is read once and kept in a cache (up to about 1 GB per picture); caches no longer used are deleted on the next generation."</string>
     <string name="moss_ref_api_note">"API job: %1$d reference picture(s), mode %2$s"</string>
     <string name="tool_add">"Add"</string>
     <string name="tool_remove">"Remove"</string>

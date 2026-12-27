@@ -16,8 +16,9 @@ import java.security.MessageDigest
  * Several pictures of one pass are read one by one (each alone through the blocks) and their keys and values are joined into one cache file
  * ([MossRefKv]); the picture then attends to all the references together, exactly as SnapRef Moss does for "Same character" and "Separate characters".
  *
- * The pictures as read (every layer's keys and values, 0.3 to 1 GB each) stay in cache/ref_<i>.kv beside them, and the joined file in cache/merged.kv,
- * so the next pictures with the same references, model and LoRAs start at once; the prompt, seed, size and strength do not matter to them.
+ * The pictures as read (every layer's keys and values, 0.3 to 1 GB each) stay in cache/p_<key>.kv beside them (the key names the picture, model,
+ * LoRA set and bank), and the joined file in cache/m_<hash of the keys>.kv, so the next pictures with the same references, model and LoRAs start
+ * at once; the prompt, seed, size and strength do not matter to them. A pass drops whatever in cache/ it does not use.
  */
 object SnapRef {
     const val REPO = "0ppxnhximxr/SnapRef-Moss-v4"
@@ -42,10 +43,10 @@ object SnapRef {
     fun readDir(root: File, bank: Bank = Bank.CHAR) = File(dir(root), bank.readDir)
     fun roleFile(root: File, bank: Bank = Bank.CHAR) = File(dir(root), bank.roleFile)
     private fun cache(root: File) = File(dir(root), "cache")
-    private fun kv(root: File, i: Int) = File(cache(root), "ref_$i.kv")
-    private fun key(root: File, i: Int) = File(cache(root), "ref_$i.key")
-    private fun merged(root: File) = File(cache(root), "merged.kv")
-    private fun mergedKey(root: File) = File(cache(root), "merged.key")
+    /** a picture's read file, named by what it was read from: the same picture, model, LoRAs and bank reuse it wherever it sits in the list */
+    private fun picKv(root: File, key: String) = File(cache(root), "p_$key.kv")
+    /** the joined file of [keys] in order */
+    private fun mergedKv(root: File, keys: List<String>) = File(cache(root), "m_${sha(keys.joinToString("|"))}.kv")
     /** the character bank and the conversion marker are there: the adapter can be read with */
     fun present(root: File) = draw(root).isFile && roleFile(root).isFile && File(readDir(root), "info.json").isFile && File(dir(root), VERSION_FILE).isFile
     /** whether this adapter has [bank] (CHAR always when it is present at all) */
@@ -58,10 +59,10 @@ object SnapRef {
         else -> Bank.CHAR
     }
     /** everything read for references is gone (the legacy single-file cache too) */
-    fun forget(root: File) {
-        cache(root).listFiles()?.forEach { it.delete() }
-        File(dir(root), "ref.kv").delete(); File(dir(root), "ref.key").delete(); File(dir(root), "ref.kv.part").delete()
-        File(dir(root), "merged.kv.part").delete()
+    fun forget(root: File) = forgetDir(dir(root))
+    internal fun forgetDir(d: File) {
+        File(d, "cache").listFiles()?.forEach { it.delete() }
+        for (n in listOf("ref.kv", "ref.key", "ref.kv.part", "merged.kv", "merged.key", "merged.kv.part")) File(d, n).delete()
     }
 
     // ---------------------------------------------------------------- the picture, as the adapter's training prepared it (its core/imaging.py)
@@ -111,6 +112,7 @@ object SnapRef {
     }
 
     private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
+    private fun sha(s: String) = hex(MessageDigest.getInstance("SHA-256").digest(s.toByteArray()))
 
     /**
      * The references ready to draw with ([pics], one to [MAX_REFS]): each read on its own with [bank] and its reading LoRA, then all joined into
@@ -133,12 +135,20 @@ object SnapRef {
             md.update("|${pic.w}x${pic.h}$stamp".toByteArray()); return hex(md.digest())
         }
         val keys = pics.map { keyOf(it) }
+        val c = cache(root).apply { mkdirs() }
+        val kvs = keys.map { picKv(root, it) }
+        val mf = if (pics.size > 1) mergedKv(root, keys) else null
+        // what this pass keeps; anything else in cache/ (other pictures, an earlier join, the old index-named files) goes now,
+        // and the room it took is what the new reads can use
+        val keep = (kvs + listOfNotNull(mf)).map { it.name }.toSet()
         var avail = free
+        c.listFiles()?.forEach { f ->
+            if (f.name !in keep) { val len = if (f.isFile) f.length() else 0L; if (f.deleteRecursively()) avail += len }
+        }
         for (i in pics.indices) {
-            val pic = pics[i]; val kf = key(root, i); val vf = kv(root, i)
-            if (kf.isFile && vf.isFile && runCatching { kf.readText() }.getOrNull() == keys[i]) continue
-            kf.delete(); val part = File(cache(root), vf.name + ".part")
-            val had = (if (vf.isFile) vf.length() else 0L) + (if (part.isFile) part.length() else 0L); vf.delete(); part.delete(); avail += had
+            val pic = pics[i]; val vf = kvs[i]
+            if (vf.isFile) continue
+            val part = File(vf.path + ".part"); part.delete()
             // the engine writes its own .part beside the file and renames it: both exist for a moment
             val need = MossRefKv.fileSize(pic.keep.size); val room = 2 * need + SLACK
             if (avail < room) full(room, avail)
@@ -149,24 +159,19 @@ object SnapRef {
             val roleBytes = roleF.readBytes(); require(roleBytes.size >= MossGen.D * 4) { "the ${bank.id} role vector is damaged (${roleBytes.size} bytes): prepare the reference files again" }
             val rb = java.nio.ByteBuffer.wrap(roleBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN); val role = FloatArray(MossGen.D) { rb.getFloat(it * 4) }
             val r = g.readRef(lat, pic.rh, pic.rw, pic.keep, role, rs, drawF, vf, { b -> onBlock(i, b) })
-            if (r == null) { vf.delete(); if (stopped()) throw InterruptedException("stopped"); error("the reference picture ${i + 1} could not be read" + Engine.lastErr().let { if (it.isEmpty()) "" else " ($it)" }) }
+            if (r == null) { vf.delete(); part.delete(); if (stopped()) throw InterruptedException("stopped"); error("the reference picture ${i + 1} could not be read" + Engine.lastErr().let { if (it.isEmpty()) "" else " ($it)" }) }
             r.close()
-            kf.writeText(keys[i])
             log("  reference ${i + 1}/${pics.size}: ${pic.w}x${pic.h}, ${pic.keep.size} of ${pic.rh * pic.rw} tokens kept, ${vf.length() shr 20} MB · ${(System.currentTimeMillis() - t0) / 1000.0}s")
         }
         val open = { f: File -> Engine.openMossRef(f, drawF) }
-        if (pics.size == 1) return open(kv(root, 0)) ?: error("the reference picture could not be opened (${Engine.lastErr()})")
-        val want = keys.joinToString("|")
-        val mf = merged(root); val mk = mergedKey(root)
-        if (mk.isFile && mf.isFile && runCatching { mk.readText() }.getOrNull() == want) open(mf)?.let { log("  reference: ${pics.size} pictures joined, the join kept from before"); return it }
-        mk.delete(); val had = if (mf.isFile) mf.length() else 0L; mf.delete(); avail += had
+        if (pics.size == 1) return open(kvs[0]) ?: error("the reference picture could not be opened (${Engine.lastErr()})")
+        if (mf!!.isFile) open(mf)?.let { log("  reference: ${pics.size} pictures joined, the join kept from before"); return it }
         val total = pics.sumOf { it.keep.size }
         val need = MossRefKv.fileSize(total); val room = need + SLACK
         if (avail < room) full(room, avail)
         val t0 = System.currentTimeMillis()
         log("  reference: joining ${pics.size} pictures, ${total} tokens, ${need shr 20} MB")
-        MossRefKv.merge(pics.indices.map { kv(root, it) }, mf)
-        mk.writeText(want)
+        MossRefKv.merge(kvs, mf)
         log("  reference: joined · ${(System.currentTimeMillis() - t0) / 1000.0}s")
         return open(mf) ?: error("the joined reference could not be opened (${Engine.lastErr()})")
     }
