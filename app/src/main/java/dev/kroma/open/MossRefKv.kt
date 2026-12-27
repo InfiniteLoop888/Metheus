@@ -111,7 +111,7 @@ internal object MossRefKv {
                             val kOff = hd.dataOff + l.toLong() * layerBytes(m) + h.toLong() * m * HEAD_DIM * 2
                             src[i].seek(kOff); src[i].readFully(buf, 0, m * HEAD_DIM * 2)
                             ByteBuffer.wrap(buf, 0, m * HEAD_DIM * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(sK, 0, m * HEAD_DIM)
-                            src[i].seek(kOff + layerBytes(m)); src[i].readFully(buf, 0, m * HEAD_DIM * 2)
+                            src[i].seek(kOff + layerBytes(m) / 2); src[i].readFully(buf, 0, m * HEAD_DIM * 2)
                             ByteBuffer.wrap(buf, 0, m * HEAD_DIM * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(sV, 0, m * HEAD_DIM)
                             for (r in 0 until hd.nKeep) {
                                 copyKRow(sK, r, dstK, row + r)
@@ -123,7 +123,7 @@ internal object MossRefKv {
                         outV.clear(); outV.asShortBuffer().put(dstV)
                         val at = base + h * headR
                         o.seek(at); o.write(outK.array())
-                        o.seek(at + layerR); o.write(outV.array())
+                        o.seek(at + layerR / 2); o.write(outV.array())
                     }
                 }
             } finally { src.forEach { it.close() } }
