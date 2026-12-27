@@ -534,6 +534,7 @@
     <string name="moss_ref_paint_hint">"Paint over the character. What is not painted is left out. Two fingers zoom in."</string>
     <string name="moss_ref_strength">"Reference strength"</string>
     <string name="moss_ref_storage">"Character reference (SnapRef)"</string>
+    <string name="moss_ref_cache">"Reference read cache (adapter kept)"</string>
     <string name="moss_ref_about">"Put in one picture of a character and write only the scene in the prompt; the character and its drawing style come from the picture.\n\nThis needs SnapRef Moss v4 by ArcAnima (Apache 2.0, %1$d MB). Clothes and small details can change."</string>
     <string name="moss_ref_reading">"Reading the reference picture… %1$d%%"</string>
     <string name="moss_ref_converting">"Preparing the reference files… %1$d%%"</string>
@@ -560,7 +561,7 @@
     <string name="moss_ref_too_many">"Only %1$d more reference picture(s) fit; the rest were left out."</string>
     <string name="moss_ref_unreadable">"The reference picture %1$s could not be opened."</string>
     <string name="moss_ref_size">"After that the phone keeps about 1.8 GB of prepared files: the character, style and separate-characters banks of the adapter."</string>
-    <string name="moss_ref_cache">"Each reference picture is read once and kept in a cache (up to about 1 GB per picture); caches no longer used are deleted on the next generation."</string>
+    <string name="moss_ref_cache_note">"Each reference picture is read once and kept in a cache (up to about 1 GB per picture); caches no longer used are deleted on the next generation."</string>
     <string name="moss_ref_api_note">"API job: %1$d reference picture(s), mode %2$s"</string>
     <string name="tool_add">"Add"</string>
     <string name="tool_remove">"Remove"</string>

@@ -125,9 +125,9 @@ private fun MainActivity.refAskFiles() {
     val haveSrc = File(SnapRef.dir(models.root), SnapRef.FILE).isFile
     val upgrade = SnapRef.present(models.root)
     val msg = when {
-        haveSrc -> tr(R.string.moss_ref_convert_note) + "\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache)
-        upgrade -> tr(R.string.moss_ref_upgrade, SnapRef.MB) + "\n" + tr(R.string.moss_ref_cache)
-        else -> tr(R.string.moss_ref_about, SnapRef.MB) + "\n\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache)
+        haveSrc -> tr(R.string.moss_ref_convert_note) + "\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache_note)
+        upgrade -> tr(R.string.moss_ref_upgrade, SnapRef.MB) + "\n" + tr(R.string.moss_ref_cache_note)
+        else -> tr(R.string.moss_ref_about, SnapRef.MB) + "\n\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache_note)
     } + if (enc > 0) "\n\n+ MOSS-Image VAE encoder: $enc MB" else ""
     AlertDialog.Builder(this).setTitle(tr(R.string.moss_ref_storage)).setMessage(msg)
         .setPositiveButton(if (haveSrc) tr(R.string.moss_ref_convert) else tr(R.string.download, "${SnapRef.MB + enc} MB")) { _, _ -> refDownload() }

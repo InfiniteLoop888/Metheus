@@ -133,8 +133,12 @@ internal fun MainActivity.storageCard(): View {
             val all = baked + extra(k.id)
             if (all.isNotEmpty()) secs.add(Sec(k.id, tr(R.string.prepared_copies), all)) }
             // MOSS-Image's character reference: the adapter's files and the picture read last, fetched and made again when needed
-            SnapRef.dir(models.root).takeIf { it.isDirectory && size(it) > 0 }?.let { d -> val b = size(d); val n = tr(R.string.moss_ref_storage)
-                secs.add(Sec("moss", n, listOf(Triple(SnapRef.NAME, b, { ask(n, b) { d.deleteRecursively(); Logs.add("snapref deleted"); fill() } })))) }
+            SnapRef.dir(models.root).takeIf { it.isDirectory && size(it) > 0 }?.let { d -> val b = size(d); val cb = SnapRef.cacheFiles(d).sumOf { size(it) }; val n = tr(R.string.moss_ref_storage)
+                val rows = ArrayList<Triple<String, Long, () -> Unit>>()
+                if (cb > 0) rows.add(Triple(tr(R.string.moss_ref_cache), cb, {
+                    ask(tr(R.string.moss_ref_cache), cb) { SnapRef.forget(models.root); Logs.add("snapref cache deleted"); fill() } }))
+                if (b - cb > 0) rows.add(Triple(SnapRef.NAME, b - cb, { ask(n, b) { d.deleteRecursively(); Logs.add("snapref deleted"); fill() } }))
+                secs.add(Sec("moss", n, rows)) }
             // the pictures kept in the app: those already in the gallery or a file, and those not saved anywhere yet
             val done = Pictures.saved(this); val (savedPics, newPics) = Pictures.all(this).partition { it.name in done }
             val pics = listOf(savedPics to R.string.pictures_saved_elsewhere, newPics to R.string.pictures_not_saved).filter { it.first.isNotEmpty() }.map { (fs, label) ->
