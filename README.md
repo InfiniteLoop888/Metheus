@@ -158,6 +158,20 @@ Metheus 基于以下模型与工具构建。完整清单与许可全文见 `app/
 
 见 [docs/BUILDING.md](docs/BUILDING.md)。NPU 引擎在独立仓库 [Kengine](https://github.com/Pixfanthav/Kengine) 开发。
 
+本 fork 在 Windows 上的构建步骤（已在 Windows 10 上实测通过，产物为 debug 签名）：
+
+1. 装好 JDK 17 与 Android SDK（platform 34、build-tools 34.0.0）。本机路径：JDK 在 `E:\AndroidDev\jdk\jdk-17.0.21.1+2`，SDK 在 `E:\AndroidDev\sdk`，Gradle 缓存在 `E:\AndroidDev\gradle-home`（不占 C 盘）。
+2. 在仓库根目录建 `local.properties`：`sdk.dir=E:/AndroidDev/sdk`（已被 .gitignore 忽略）。
+3. 准备原生库：`engine` 子模块是空的，不能直接 `git clone --recursive` 得到编译好的库。从上游 release 的 `metheus-0.13.1.apk` 里解出 `lib/arm64-v8a/` 下的 `.so`（libkengine*、libkblock、libkconv、libllamacomp、libyuesynth、libggml*；onnxruntime 的库由 Maven 依赖自带，不用解），放到 `app/src/main/jniLibs/arm64-v8a/`（已被 .gitignore 忽略）。
+4. 构建（Git Bash）：
+
+   ```bash
+   export JAVA_HOME="E:/AndroidDev/jdk/jdk-17.0.21.1+2" ANDROID_HOME="E:/AndroidDev/sdk" GRADLE_USER_HOME="E:/AndroidDev/gradle-home"
+   ./gradlew assembleGithubDebug
+   ```
+
+5. 产物：`app/build/outputs/apk/github/debug/app-github-debug.apk`。没有 `keystore.properties` 时用 Gradle 自动生成的 debug keystore 签名（证书 `CN=Android Debug`）；放进 `keystore.properties` 后会改用 release key 签名。
+
 ## 许可
 
 应用遵循 GPL-3.0（`LICENSE`、`LICENSE.NOTE.md`）。各模型另有自己的许可，全文在 `app/src/main/assets/` 的 `NOTICE.txt` 与 `*_LICENSE.txt`。Anima、FLUX.2 Klein 9B 与 YuE2 仅限非商业用途。Metheus 是独立项目，与上述模型的制作方无关。
@@ -300,6 +314,20 @@ Metheus is built on these models and tools. The full list and the complete licen
 ## Build
 
 See [docs/BUILDING.md](docs/BUILDING.md). The NPU engine is developed in a separate repository, [Kengine](https://github.com/Pixfanthav/Kengine).
+
+How to build this fork on Windows (tested on Windows 10, produces a debug-signed APK):
+
+1. Install JDK 17 and the Android SDK (platform 34, build-tools 34.0.0). On the machine this was set up on: JDK at `E:\AndroidDev\jdk\jdk-17.0.21.1+2`, SDK at `E:\AndroidDev\sdk`, Gradle cache at `E:\AndroidDev\gradle-home` (keeps it off the C: drive).
+2. Create `local.properties` in the repository root: `sdk.dir=E:/AndroidDev/sdk` (ignored by .gitignore).
+3. Get the native libraries: the `engine` submodule is empty and does not give you compiled libraries. Extract the `.so` files under `lib/arm64-v8a/` of the upstream `metheus-0.13.1.apk` release (libkengine*, libkblock, libkconv, libllamacomp, libyuesynth, libggml*; the onnxruntime libraries come with the Maven dependency, so skip those) into `app/src/main/jniLibs/arm64-v8a/` (ignored by .gitignore).
+4. Build (Git Bash):
+
+   ```bash
+   export JAVA_HOME="E:/AndroidDev/jdk/jdk-17.0.21.1+2" ANDROID_HOME="E:/AndroidDev/sdk" GRADLE_USER_HOME="E:/AndroidDev/gradle-home"
+   ./gradlew assembleGithubDebug
+   ```
+
+5. Output: `app/build/outputs/apk/github/debug/app-github-debug.apk`. Without `keystore.properties` it is signed with Gradle's generated debug keystore (certificate `CN=Android Debug`); add `keystore.properties` and it is signed with the release key instead.
 
 ## License
 
