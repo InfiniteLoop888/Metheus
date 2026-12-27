@@ -47,8 +47,10 @@ object SnapRef {
     private fun picKv(root: File, key: String) = File(cache(root), "p_$key.kv")
     /** the joined file of [keys] in order */
     private fun mergedKv(root: File, keys: List<String>) = File(cache(root), "m_${sha(keys.joinToString("|"))}.kv")
-    /** the character bank and the conversion marker are there: the adapter can be read with */
-    fun present(root: File) = draw(root).isFile && roleFile(root).isFile && File(readDir(root), "info.json").isFile && File(dir(root), VERSION_FILE).isFile
+    /** the character bank's files are there: the adapter can be read with. An older single-bank conversion has exactly these files
+     *  (same read/, snapref_draw.bin, role.f32) and no [VERSION_FILE], so it is kept as it is: character reads work without
+     *  downloading the 706 MB source again, and only the style / separate-character banks ask for the v4 conversion. */
+    fun present(root: File) = draw(root).isFile && roleFile(root).isFile && File(readDir(root), "info.json").isFile
     /** whether this adapter has [bank] (CHAR always when it is present at all) */
     fun has(root: File, bank: Bank) = present(root) && (bank == Bank.CHAR || draw(root, bank).isFile && roleFile(root, bank).isFile && File(readDir(root, bank), "info.json").isFile)
     /** the bank a mode and a picture count are read with: "same character" (Character) or one picture: CHAR; "multi"/"separate" with two or more and the
@@ -125,6 +127,8 @@ object SnapRef {
         require(pics.size in 1..MAX_REFS) { "1 to $MAX_REFS reference pictures" }
         require(has(root, bank)) { "the ${bank.id} part of the SnapRef adapter is not installed" }
         cache(root).mkdirs()
+        // an older conversion's cache sits beside cache/ and is never read again (it can be close to a GB)
+        for (n in listOf("ref.kv", "ref.key", "ref.kv.part", "merged.kv", "merged.key", "merged.kv.part")) File(dir(root), n).delete()
         // in a folder of its own: beside the drawing set it would take that one's place in the engine's LoRA cache
         val rs = LoraSet.write(File(dir(root), ".read_set_${bank.id}.txt"), set + (readDir(root, bank) to 1f))
         val w0 = File(eng, "weights_b0.f16"); val drawF = draw(root, bank); val roleF = roleFile(root, bank)

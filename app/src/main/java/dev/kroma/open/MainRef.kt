@@ -157,7 +157,7 @@ internal fun MainActivity.refDownload() {
 internal fun MainActivity.refPics(root: File): List<SnapRef.Pic>? {
     val items = refItems()
     if (items.isEmpty()) return emptyList()
-    if (!SnapRef.present(root)) { Logs.add("reference: its files are not here (or are not the multi-reference kind yet)"); return null }
+    if (!SnapRef.present(root)) { Logs.add("reference: its files are not here"); return null }
     val style = refMode() == "style"
     return items.map { it ->
         val b = thumbOf(it.file, 1024) ?: error(tr(R.string.moss_ref_unreadable, it.file.name))       // at least 1024 high, or the picture's own size

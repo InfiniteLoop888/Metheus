@@ -9,7 +9,7 @@
   - 生成失败（参考图读取失败、空间不足、被停止等）的原因写进 error 事件的 `message`，不再一律 `generation failed`。
 
 - **MOSS 参考图生图补全（SnapRef Moss v4 多参考）**：参考图框支持最多 4 张参考图（多选一次添加，点缩略图可涂抹保留区域或移除），每种参考图可单独决定涂哪里；新增「参考模式」：同一角色（多视角）/ 分别角色（多人）/ 只参考画风，参考强度档位扩到 0.25–2.0。
-  - `LoraImport.convertSnapRef` 一次转换出 v4 适配器的三套权重（bank）：character（`read/`+`snapref_draw.bin`+`role.f32`）、style（`read_style/`+`snapref_draw_style.bin`+`role_style.f32`）、multi（`read_multi/`+`snapref_draw_multi.bin`+`role_multi.f32`），最后写版本标记 `v2`；旧版单 bank 转换会被识别为「需重新准备」，在参考图框里重新下载一次即可（转换文件约 1.8 GB）。
+  - `LoraImport.convertSnapRef` 一次转换出 v4 适配器的三套权重（bank）：character（`read/`+`snapref_draw.bin`+`role.f32`）、style（`read_style/`+`snapref_draw_style.bin`+`role_style.f32`）、multi（`read_multi/`+`snapref_draw_multi.bin`+`role_multi.f32`），最后写版本标记 `v2`；旧版单 bank 转换的 character 文件与新格式相同，直接沿用（`SnapRef.present` 不再要求 `v2`，`has(CHAR)` 照常为真，仅 character 模式可用），只有要用画风 / 分别角色时才提示重新下载源文件（706 MB，转换后自动删除）再转换。
   - `SnapRef` 按参考图逐张读取（每张按内容+模型+LoRA+bank 缓存为 `cache/p_<key>.kv`，多次使用或调换顺序都能复用；本次用不到的缓存文件在读取前清掉并计入可用空间）；多张时新增 `MossRefKv.merge` 把各张的保留 token 行按引擎的 32×32 分块布局重新排列、拼接为一份联合缓存 `cache/m_<hash>.kv`（新行数 `rows(ΣnKeep)`、位置表顺序拼接，按 head 流式搬运，内存约 10 MB），引擎一步注意力同时看到全部参考图（对应官方同一角色多图 / 多人分别角色）。单张参考不合并、直接使用。
   - 修复 v4 转换的 character drawing：`draw.layers.*.q/o.A/B` 在文件里是全 rank（128）形状，此前按 `character_rank`（64）校验形状会报 `unsupported LoRA format`；现在按全 rank 读取后取前 `character_rank` 行/列（与官方 character 视图一致）。转换开始时清掉旧版本缓存。
   - 步骤进度按「第 i/n 张参考图、读取块 b/42」显示；日志记录模式、bank、强度；PNG 元数据写入 `reference`、`reference_strength`、`reference_mode`、`reference_count`。

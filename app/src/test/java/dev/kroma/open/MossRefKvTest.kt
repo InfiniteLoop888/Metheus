@@ -76,12 +76,14 @@ class MossRefKvTest {
             val dir = SnapRef.dir(root).apply { mkdirs() }
             fun bank(b: SnapRef.Bank) { File(dir, b.drawFile).writeBytes(ByteArray(1)); File(dir, b.roleFile).writeBytes(ByteArray(1)); File(dir, b.readDir).mkdirs(); File(dir, b.readDir + "/info.json").writeText("{}") }
             bank(SnapRef.Bank.CHAR)
-            assertFalse(SnapRef.present(root))                                  // an older single-bank conversion
-            File(dir, SnapRef.VERSION_FILE).writeText("2")
+            // an older single-bank conversion is kept as character only: present and readable, without the v4 marker
             assertTrue(SnapRef.present(root)); assertTrue(SnapRef.has(root, SnapRef.Bank.CHAR))
             assertFalse(SnapRef.has(root, SnapRef.Bank.STYLE)); assertFalse(SnapRef.has(root, SnapRef.Bank.MULTI))
             assertEquals(SnapRef.Bank.CHAR, SnapRef.bankFor(root, "style", 1)); assertEquals(SnapRef.Bank.CHAR, SnapRef.bankFor(root, "multi", 3))
+            File(dir, SnapRef.VERSION_FILE).writeText("2")
+            assertTrue(SnapRef.present(root))
             bank(SnapRef.Bank.STYLE); bank(SnapRef.Bank.MULTI)
+            assertTrue(SnapRef.has(root, SnapRef.Bank.STYLE)); assertTrue(SnapRef.has(root, SnapRef.Bank.MULTI))
             assertEquals(SnapRef.Bank.STYLE, SnapRef.bankFor(root, "style", 1)); assertEquals(SnapRef.Bank.MULTI, SnapRef.bankFor(root, "multi", 2))
             assertEquals(SnapRef.Bank.CHAR, SnapRef.bankFor(root, "multi", 1)); assertEquals(SnapRef.Bank.CHAR, SnapRef.bankFor(root, "char", 3))
         } finally { root.deleteRecursively() }

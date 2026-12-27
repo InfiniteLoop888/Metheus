@@ -371,8 +371,8 @@ object ApiServer {
             if (!SnapRef.present(root)) throw IllegalArgumentException("moss reference (SnapRef) files are not installed: open the app's MOSS reference box once to download them")
             if (MossGen.encoderDir(root) == null) throw IllegalArgumentException("moss VAE encoder (moss_bundle/vae/fvenc.w) is missing: cannot read the reference picture")
             val mode = media.mossMode ?: "char"
-            if (mode == "style" && !SnapRef.has(root, SnapRef.Bank.STYLE)) throw IllegalArgumentException("reference_mode=style needs the v4 SnapRef adapter: download it again from the app's MOSS reference box")
-            if (mode == "multi" && media.mossRefs.size > 1 && !SnapRef.has(root, SnapRef.Bank.MULTI)) throw IllegalArgumentException("reference_mode=separate needs the v4 SnapRef adapter: download it again from the app's MOSS reference box")
+            if (mode == "style" && !SnapRef.has(root, SnapRef.Bank.STYLE)) throw IllegalArgumentException("reference_mode=style needs the SnapRef style bank: open the app's MOSS reference box once to download the multi-reference files")
+            if (mode == "multi" && media.mossRefs.size > 1 && !SnapRef.has(root, SnapRef.Bank.MULTI)) throw IllegalArgumentException("reference_mode=separate needs the SnapRef multi-character bank: open the app's MOSS reference box once to download the multi-reference files")
         }
         return MainActivity.Job(expanded, steps, seed, w, h, model, loras, raw = raw,
             format = req.optString("format", "rgb").trim().lowercase(), sampler = reqSampler, scheduler = reqSched,

@@ -870,7 +870,8 @@ object LoraImport {
      *   character: the first character_rank ranks of read./draw. under character.lam (v3: all of them under lam) -> read/, snapref_draw.bin, role.f32;
      *   style (v4): all ranks of read./draw. under lam -> read_style/, snapref_draw_style.bin, role_style.f32;
      *   separate characters (v4): the multi.read./multi.draw. part at its own rank, multi.lam and multi.role -> read_multi/, snapref_draw_multi.bin, role_multi.f32.
-     * SnapRef.VERSION_FILE is written last, so an interrupted conversion leaves nothing the app takes for ready.
+     * SnapRef.VERSION_FILE is written last; an interrupted conversion still leaves at most its completed character bank usable
+     * (SnapRef.present only asks for the character files, so an older single-bank conversion is kept as well).
      */
     fun convertSnapRef(src: File, dir: File) = RandomAccessFile(src, "r").use { raf ->
         val rd = Reader(raf); val ts = rd.ts; val nb = 42; val d = 3072; val h = 24
