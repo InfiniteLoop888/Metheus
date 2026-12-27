@@ -234,15 +234,21 @@ for (;;) {
 }
 ```
 
-## 6. 并发
+## 6. 并发与排队
 
-**同一时间只跑一个任务**：接口与界面生成共用一把锁。忙时 `/generate` 直接返回：
+**同一时间只画一张**：接口与界面生成共用一把锁，但同时到达的 `/generate` 请求不再直接报错，而是**先来先到排队**（小手机正文生图一轮会同时发多张）：
 
-```json
-{"type":"error","message":"busy: another generation is running"}
-```
+- 请求先解析（坏请求 / 空提示词 / 参考文件缺失立即返回 `error`，不占排队位置）；能解析的领号排队，轮到它、且没有接口任务或界面生成在跑时才开始画；
+- 排队期间 HTTP 连接保持，约每秒收到一条 `progress` 心跳：
 
-调用方应串行，或先用 `/status` 的 `busy` 判断。
+  ```json
+  {"type":"progress","step":0,"total_steps":8,"percent":0,"queued":true,"queue_position":1}
+  ```
+
+  `queued: true` 表示还在排队，`queue_position` 是它在等待队列里的位次（1 = 下一个就是它）。正式开画后仍是原来的 `progress`（不带 `queued`），随后 `complete` 或 `error`；
+- 最多 16 个请求同时等待，再多返回 `{"type":"error","message":"busy: 16 requests are already waiting"}`；
+- 每个请求的起始图 / 参考图 / 蒙版写在 `cache/api_media/q…/` 各自的目录里，排队与生成互不覆盖，请求结束后删除；
+- 界面正在生成时接口请求同样排队等它结束；单个请求排队后开始画的 30 分钟超时只结束连接，不打断仍在跑的生成。
 
 ## 7. 排错
 
@@ -250,8 +256,8 @@ for (;;) {
 |---|---|
 | `connection refused` | App 没运行，或服务没起来（重新打开 App） |
 | `Kroma is not running` | 界面被销毁/进程被回收，先打开 App |
-| `busy` | 有生成在跑，等结束 |
-| 一直无数据 | 模型加载中/排队，客户端超时设长（≥30 分钟） |
+| `busy: … already waiting` | 排队已满（16 个在等），稍后再试 |
+| 一直无数据 | 模型加载中；排队中会有 `queued: true` 的 progress 心跳，客户端超时设长（≥30 分钟） |
 | 尺寸不对 | 超出模型限制时按 App 规则修正，以 `complete` 返回的宽高为准 |
 | 端口被占用 | 设置 → 接口端口，换一个 |
 
@@ -275,4 +281,4 @@ A local HTTP API for this fork: `http://127.0.0.1:8081` (configurable in Setting
   (`progress` / `complete` / `error`); only `prompt` is required, everything else falls back to the app's current settings
 - Optional image inputs (base64 or `data:` URL): `init_image` + `mask` + `denoise`/`denoise_strength` + `fit` (img2img / inpaint / outpaint), `reference_image` / `reference_images` (MOSS: 1–4 SnapRef references; Klein/Mage-Flow: 1–3 edit references) + `reference_mask` / `reference_masks` + `reference_mode` (`character` same character / `separate` one per person / `style`) + `reference_strength`. Request media is self-contained: the app's on-screen start/reference pictures are neither used nor modified. MOSS reads one SnapRef bank per pass, so Character & Style / Mix (two simultaneous readers), per-card weights and fidelity are not available
 - `complete.image` is **raw RGB** (3 bytes per pixel, no alpha), like LocalDream; `/last.png` serves the PNG file
-- One generation at a time; the app must have been opened once and its process must be alive (enable the 1×1 keep-alive window)
+- One generation at a time; the app must have been opened once and its process must be alive (enable the 1×1 keep-alive window). Concurrent `/generate` requests queue first-come-first-served (up to 16 waiting): while queued the client gets `progress` heartbeats with `"queued":true,"queue_position":N` about once a second, then the normal progress events, `complete` or `error`

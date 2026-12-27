@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- **8081 接口支持多请求排队**：同时到达的 `/generate` 不再直接回 `busy: another generation is running`，改为先来先到排队（最多 16 个等待），一次只画一张、界面正在画也等它画完；排队期间每秒发 `progress` 心跳（`"queued":true,"queue_position":N`，字段与正式进度同形，旧客户端可忽略），开画后照常。每个请求的起始图/参考图/蒙版改写进 `cache/api_media/q…` 各自目录、请求结束删除，排队请求互不覆盖；响应字段先快照再编码，避免相邻任务串结果。修复小手机正文生图一轮多图并发提交时除第一张外全部失败的问题；`docs/API.md` 并发/排错章节已更新。
+
 - **MOSS 参考图生图补全（SnapRef Moss v4 多参考）**：参考图框支持最多 4 张参考图（多选一次添加，点缩略图可涂抹保留区域或移除），每种参考图可单独决定涂哪里；新增「参考模式」：同一角色（多视角）/ 分别角色（多人）/ 只参考画风，参考强度档位扩到 0.25–2.0。
   - `LoraImport.convertSnapRef` 一次转换出 v4 适配器的三套权重（bank）：character（`read/`+`snapref_draw.bin`+`role.f32`）、style（`read_style/`+`snapref_draw_style.bin`+`role_style.f32`）、multi（`read_multi/`+`snapref_draw_multi.bin`+`role_multi.f32`），最后写版本标记 `v2`；旧版单 bank 转换会被识别为「需重新准备」，在参考图框里重新下载一次即可（转换文件约 1.8 GB）。
   - `SnapRef` 按参考图逐张读取（每张按内容+模型+LoRA+bank 缓存 `cache/ref_i.kv`）；多张时新增 `MossRefKv.merge` 把各张的保留 token 行按引擎的 32×32 分块布局重新排列、拼接为一份联合缓存 `cache/merged.kv`（新行数 `rows(ΣnKeep)`、位置表顺序拼接），引擎一步注意力同时看到全部参考图（对应官方同一角色多图 / 多人分别角色）。单张参考不合并、直接使用。

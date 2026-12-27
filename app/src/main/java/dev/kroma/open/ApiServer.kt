@@ -12,6 +12,7 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -41,6 +42,10 @@ object ApiServer {
     @Volatile private var lastFile: File? = null
     @Volatile private var lastError: String? = null
     private var latch: CountDownLatch? = null
+
+    /** 同时到达的 /generate 请求先来先到排队（小手机正文生图一轮会同时发多张）：最多 [MAX_QUEUE] 个在等 */
+    private const val MAX_QUEUE = 16
+    private val queue = ApiFifo(MAX_QUEUE)
 
     /** 局域网开放：监听 0.0.0.0（同一 Wi-Fi 下别的设备也能连）；默认只监听 127.0.0.1 */
     @Volatile var lan = false
@@ -167,8 +172,8 @@ object ApiServer {
     }
 
     private fun generate(ctx: Context, out: BufferedOutputStream, body: ByteArray) {
-        var act = MainActivity.instance
-        if (act == null) {
+        var got = MainActivity.instance
+        if (got == null) {
             // 系统会回收后台的 Activity（进程和前台服务都还在）——以前这里直接拒绝且不留日志，
             // 脚本侧表现就是“画完一张就不画了”。hex.40 起：先把 Activity 拉回来再出图
             // （有悬浮窗权限时后台启动不受 Android 10+ 限制；没权限则明确报错）。
@@ -177,87 +182,134 @@ object ApiServer {
                 .onFailure { Logs.add("api: relaunch failed: ${it.message}") }
             val t0 = System.currentTimeMillis()
             while (MainActivity.instance == null && System.currentTimeMillis() - t0 < 6000) Thread.sleep(100)
-            act = MainActivity.instance
-            if (act == null) {
+            got = MainActivity.instance
+            if (got == null) {
                 Logs.add("api: relaunch did not produce a UI instance in 6 s — refusing")
                 sseError(out, "Metheus-Qing is not running and could not start itself. Open the app once (and allow Display-over-other-apps in its settings).")
                 return
             }
             Logs.add("api: UI instance back in ${System.currentTimeMillis() - t0} ms")
         }
-        if (act.running || active != null) { Logs.add("api: rejected busy (running=${act.running}, api=${active != null})"); sseError(out, "busy: another generation is running"); return }
-        val job = try { buildJob(act, JSONObject(String(body, Charsets.UTF_8))) }
-        catch (e: Exception) { Logs.add("api: bad request: ${e.message}"); sseError(out, "bad request: ${e.message}"); return }
-        if (job.prompt.isBlank()) { Logs.add("api: rejected empty prompt"); sseError(out, "empty prompt"); return }
+        var act: MainActivity = got ?: return
+        // 本次请求自己的媒体目录（起始图/参考图/蒙版）：同时排队/生成的请求互不覆盖，结束时删掉
+        val mediaDir = File(File(act.cacheDir, "api_media"), "q" + java.lang.Long.toString(System.nanoTime(), 36) + "-" + Thread.currentThread().id)
+        // 先解析请求：坏请求立刻报错，不占排队位置
+        val job = try { buildJob(act, JSONObject(String(body, Charsets.UTF_8)), mediaDir) }
+        catch (e: Exception) { mediaDir.deleteRecursively(); Logs.add("api: bad request: ${e.message}"); sseError(out, "bad request: ${e.message}"); return }
+        if (job.prompt.isBlank()) { mediaDir.deleteRecursively(); Logs.add("api: rejected empty prompt"); sseError(out, "empty prompt"); return }
 
-        active = job; lastFile = null; lastError = null; doneAt = 0; genInfo = null
-        latch = CountDownLatch(1)
-        val t0 = System.currentTimeMillis()
-        writeHead(out, "text/event-stream; charset=utf-8")
-        sse(out, """{"type":"progress","step":0,"total_steps":${job.steps},"percent":0}""")
-        out.flush()
-        act.runOnUiThread { act.generate(listOf(job)) }
-        Logs.add("api: job started (model=${job.model}, ${job.w}×${job.h}, ${job.steps} steps, sampler=${job.sampler ?: "(app)"}, scheduler=${job.scheduler ?: "(app)"}, cfg=${job.cfg ?: "(app)"}, ref=${job.media?.let { (it.mossRefs.isNotEmpty() || it.refFile != null || it.refFiles.isNotEmpty()) } ?: false}${job.media?.mossRefs?.takeIf { it.isNotEmpty() }?.let { "x${it.size}/${job.media?.mossMode ?: "char"}" } ?: ""}, init=${job.media?.initFile != null})")
-
-        val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
-        while (System.currentTimeMillis() < deadline) {
-            if (latch?.await(200, TimeUnit.MILLISECONDS) == true) break
-            val total = act.stepsNow.coerceAtLeast(job.steps)
-            val step = act.stepNow.coerceAtLeast(0)
-            val pct = if (total > 0) (step * 100 / total).coerceIn(0, 99) else 0
-            runCatching { sse(out, """{"type":"progress","step":$step,"total_steps":$total,"percent":$pct}"""); out.flush() }
-        }
-        if (latch?.count == 1L) {   // 超时
-            Logs.add("api: generation timed out")
-            runCatching { sse(out, """{"type":"error","message":"timeout after 30 minutes"}"""); out.flush() }
-            active = null
-            return
-        }
-        val f = lastFile
-        if (f != null && f.isFile) {
-            val jpeg = job.format == "jpeg"
-            val bmp = android.graphics.BitmapFactory.decodeFile(f.path)
-            if (bmp != null) {
-                val bw = bmp.width; val bh = bmp.height
-                val imgFmt = if (jpeg) ",\"img\":\"jpeg\"" else ""
-                // jpeg：App 直接编码（体积约为 RGB 的 1/10，脚本免逐像素转换）；默认仍是裸 RGB base64（兼容旧脚本）
-                val b64 = if (jpeg) {
-                    val bo = java.io.ByteArrayOutputStream()
-                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, bo)
-                    bmp.recycle()
-                    Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)
-                } else {
-                    val px = IntArray(bw * bh)
-                    bmp.getPixels(px, 0, bw, 0, 0, bw, bh)
-                    val rgb = ByteArray(bw * bh * 3)
-                    var o = 0
-                    for (c in px) { rgb[o++] = (c shr 16).toByte(); rgb[o++] = (c shr 8).toByte(); rgb[o++] = c.toByte() }
-                    bmp.recycle()
-                    Base64.encodeToString(rgb, Base64.NO_WRAP)
+        // 同时到达的请求（小手机正文生图一轮会同时发多张）先来先到排队，一次只画一张；界面正在画也等它画完
+        val ticket = queue.enqueue()
+        if (ticket == null) { mediaDir.deleteRecursively(); Logs.add("api: rejected, queue full"); sseError(out, "busy: $MAX_QUEUE requests are already waiting"); return }
+        var head = false; var held = false; var started = false; var done = false
+        val tQueued = System.currentTimeMillis()
+        try {
+            var beat = 0L
+            // 轮到：队首、没有接口任务在画（active）、界面也没在画（act.running）；后两个条件可能在等的时候变化，所以轮询
+            while (!queue.tryAcquire(ticket) { active == null && !act.running }) {
+                if (!running) { fail(out, head, "server stopped"); return }
+                val now = System.currentTimeMillis()
+                if (!head) { writeHead(out, "text/event-stream; charset=utf-8"); head = true; beat = 0L }
+                if (now - beat >= 1000L) {
+                    beat = now
+                    // 排队中：与正式进度同一形状（另带 queued / queue_position），保活连接，客户端不会当成超时或断线
+                    val msg = """{"type":"progress","step":0,"total_steps":${job.steps},"percent":0,"queued":true,"queue_position":${queue.position(ticket)}}"""
+                    if (!runCatching { sse(out, msg); out.flush(); true }.getOrDefault(false)) return   // 客户端已断开：让出位置
                 }
-                // 计时到图片写盘完成（noteFile）为止：不含收尾清理、轮询间隔与本次编码传输
-                val tGen = if (doneAt > 0) doneAt - t0 else System.currentTimeMillis() - t0
-                // 阶段耗时（与 App 图片信息面板同口径）：纯模型阶段，供脚本展示
-                val stages = genInfo?.let { g -> runCatching { JSONObject(g) }.getOrNull() }?.let { g ->
-                    buildString {
-                        g.optDouble("seconds", -1.0).takeIf { it >= 0 }?.let { append(",\"app_seconds\":$it") }
-                        g.optDouble("text_encoder_s", -1.0).takeIf { it >= 0 }?.let { append(",\"text_encoder_s\":$it") }
-                        g.optDouble("refiner_s", -1.0).takeIf { it >= 0 }?.let { append(",\"refiner_s\":$it") }
-                        g.optDouble("dit_s", -1.0).takeIf { it >= 0 }?.let { append(",\"dit_s\":$it") }
-                        g.optDouble("vae_s", -1.0).takeIf { it >= 0 }?.let { append(",\"vae_s\":$it") }
-                        g.optInt("prompt_tokens", 0).takeIf { it > 0 }?.let { append(",\"prompt_tokens\":$it") }
+                Thread.sleep(100)
+            }
+            held = true
+            // 排队期间界面实例可能被系统重建：重新取一次
+            act = MainActivity.instance ?: act
+            active = job; lastFile = null; lastError = null; doneAt = 0; genInfo = null
+            latch = CountDownLatch(1)
+            val t0 = System.currentTimeMillis()
+            if (!head) { writeHead(out, "text/event-stream; charset=utf-8"); head = true }
+            sse(out, """{"type":"progress","step":0,"total_steps":${job.steps},"percent":0}""")
+            out.flush()
+            act.runOnUiThread { act.generate(listOf(job)) }
+            started = true
+            if (beat > 0) Logs.add("api: queued request started after ${(System.currentTimeMillis() - tQueued) / 1000}s")
+            Logs.add("api: job started (model=${job.model}, ${job.w}×${job.h}, ${job.steps} steps, sampler=${job.sampler ?: "(app)"}, scheduler=${job.scheduler ?: "(app)"}, cfg=${job.cfg ?: "(app)"}, ref=${job.media?.let { (it.mossRefs.isNotEmpty() || it.refFile != null || it.refFiles.isNotEmpty()) } ?: false}${job.media?.mossRefs?.takeIf { it.isNotEmpty() }?.let { "x${it.size}/${job.media?.mossMode ?: "char"}" } ?: ""}, init=${job.media?.initFile != null})")
+
+            val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
+            while (System.currentTimeMillis() < deadline) {
+                if (latch?.await(200, TimeUnit.MILLISECONDS) == true) break
+                val total = act.stepsNow.coerceAtLeast(job.steps)
+                val step = act.stepNow.coerceAtLeast(0)
+                val pct = if (total > 0) (step * 100 / total).coerceIn(0, 99) else 0
+                runCatching { sse(out, """{"type":"progress","step":$step,"total_steps":$total,"percent":$pct}"""); out.flush() }
+            }
+            if (latch?.count == 1L) {   // 超时：生成还在跑，媒体文件留给它（过期清理）
+                Logs.add("api: generation timed out")
+                runCatching { sse(out, """{"type":"error","message":"timeout after 30 minutes"}"""); out.flush() }
+                active = null
+                return
+            }
+            done = true
+            // 结果字段先抄到局部：响应编码期间界面若又开始一张，也不会串
+            val f = lastFile; val err = lastError; val gi = genInfo; val doneT = doneAt
+            if (f != null && f.isFile) {
+                val jpeg = job.format == "jpeg"
+                val bmp = android.graphics.BitmapFactory.decodeFile(f.path)
+                if (bmp != null) {
+                    val bw = bmp.width; val bh = bmp.height
+                    val imgFmt = if (jpeg) ",\"img\":\"jpeg\"" else ""
+                    // jpeg：App 直接编码（体积约为 RGB 的 1/10，脚本免逐像素转换）；默认仍是裸 RGB base64（兼容旧脚本）
+                    val b64 = if (jpeg) {
+                        val bo = java.io.ByteArrayOutputStream()
+                        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, bo)
+                        bmp.recycle()
+                        Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)
+                    } else {
+                        val px = IntArray(bw * bh)
+                        bmp.getPixels(px, 0, bw, 0, 0, bw, bh)
+                        val rgb = ByteArray(bw * bh * 3)
+                        var o = 0
+                        for (c in px) { rgb[o++] = (c shr 16).toByte(); rgb[o++] = (c shr 8).toByte(); rgb[o++] = c.toByte() }
+                        bmp.recycle()
+                        Base64.encodeToString(rgb, Base64.NO_WRAP)
                     }
-                } ?: ""
-                sse(out, """{"type":"complete","image":"$b64","width":$bw,"height":$bh,"seed":${job.seed ?: 0},"generation_time_ms":$tGen$imgFmt$stages}""")
-            } else sse(out, """{"type":"error","message":"could not decode the picture"}""")
-        } else {
-            sse(out, """{"type":"error","message":"${(lastError ?: "no picture").replace("\"", "'")}"}""")
+                    // 计时到图片写盘完成（noteFile）为止：不含收尾清理、轮询间隔与本次编码传输
+                    val tGen = if (doneT > 0) doneT - t0 else System.currentTimeMillis() - t0
+                    // 阶段耗时（与 App 图片信息面板同口径）：纯模型阶段，供脚本展示
+                    val stages = gi?.let { g -> runCatching { JSONObject(g) }.getOrNull() }?.let { g ->
+                        buildString {
+                            g.optDouble("seconds", -1.0).takeIf { it >= 0 }?.let { append(",\"app_seconds\":$it") }
+                            g.optDouble("text_encoder_s", -1.0).takeIf { it >= 0 }?.let { append(",\"text_encoder_s\":$it") }
+                            g.optDouble("refiner_s", -1.0).takeIf { it >= 0 }?.let { append(",\"refiner_s\":$it") }
+                            g.optDouble("dit_s", -1.0).takeIf { it >= 0 }?.let { append(",\"dit_s\":$it") }
+                            g.optDouble("vae_s", -1.0).takeIf { it >= 0 }?.let { append(",\"vae_s\":$it") }
+                            g.optInt("prompt_tokens", 0).takeIf { it > 0 }?.let { append(",\"prompt_tokens\":$it") }
+                        }
+                    } ?: ""
+                    sse(out, """{"type":"complete","image":"$b64","width":$bw,"height":$bh,"seed":${job.seed ?: 0},"generation_time_ms":$tGen$imgFmt$stages}""")
+                } else sse(out, """{"type":"error","message":"could not decode the picture"}""")
+            } else {
+                sse(out, """{"type":"error","message":"${(err ?: "no picture").replace("\"", "'")}"}""")
+            }
+            runCatching { out.flush() }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            fail(out, head, "stopped")
+        } catch (e: Throwable) {
+            Logs.add("api: handler error: ${e.message}")
+            fail(out, head, e.message ?: "generation failed")
+        } finally {
+            // 位置一直占到响应读完：下一个请求开始清 lastFile 等结果字段时，这个请求已经用完了它们
+            if (held) queue.release() else queue.cancel(ticket)
+            if (!started || done) mediaDir.deleteRecursively()      // 超时/中断时生成还在用媒体文件，留给 6 小时过期清理
         }
-        runCatching { out.flush() }
+    }
+
+    /** 失败时回给客户端：已发过 HTTP 头就只发 error 事件，否则发完整的头 + error */
+    private fun fail(out: BufferedOutputStream, head: Boolean, msg: String) {
+        val m = msg.replace("\"", "'")
+        runCatching { if (head) { sse(out, """{"type":"error","message":"$m"}"""); out.flush() } else sseError(out, msg) }
     }
 
     /** 请求里的字段优先；没给 / 0 就用 App 当前设置（只给 prompt 就是极简） */
-    private fun buildJob(act: MainActivity, req: JSONObject): MainActivity.Job {
+    private fun buildJob(act: MainActivity, req: JSONObject, mediaDir: File): MainActivity.Job {
         val model = req.optString("model", "").ifEmpty { act.prefs.getString("model", "") ?: "krea" }
         // 极简模式读界面滑块的实时值（滞后会导致端口一直用上一次点生成时的旧配置）
         val steps = req.optInt("steps", 0).takeIf { it > 0 } ?: act.stepsUi.takeIf { it > 0 } ?: act.prefs.getInt("steps", 8)
@@ -302,7 +354,7 @@ object ApiServer {
         val raw = rawPrompt
         val expanded = act.expandPromptFor(model, raw)
         // 参考图 / 起始图（base64 JSON 字段）：每张图的媒体按请求自包含，不读写界面缓存里的参考图/起始图
-        val media = parseMedia(act, req, model)
+        val media = parseMedia(act, req, model, mediaDir)
         // MOSS 参考图需要 App 里已装好 SnapRef 适配器（含所选模式所需的 bank）与 VAE 编码器（否则生成时会静默退回纯文生图，这里明确报错）
         if (model == "moss" && media.mossRefs.isNotEmpty()) {
             val root = act.models.root
@@ -323,9 +375,9 @@ object ApiServer {
      *  reference_image / reference_mask / reference_strength(0..2 或 0..200%) → MOSS 角色参考（SnapRef），其它模型为编辑参考
      *  reference_images[] → 编辑模型（Klein / Mage-Flow 等）的 1~3 张参考图（MOSS 取第一张作角色参考）
      */
-    private fun parseMedia(act: MainActivity, req: JSONObject, model: String): JobMedia {
-        val dir = File(act.cacheDir, "api_media")
-        runCatching { dir.listFiles()?.forEach { it.delete() } }
+    private fun parseMedia(act: MainActivity, req: JSONObject, model: String, dir: File): JobMedia {
+        // 每个请求自己的目录（generate() 建好传进来）：排队的请求之间互不覆盖；半途失败留下的旧目录按 6 小时过期清掉
+        runCatching { dir.mkdirs(); dir.parentFile?.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 6 * 3600_000L }?.forEach { it.deleteRecursively() } }
         val init = decodeImage(act, req.opt("init_image"), dir, "init.img")
         val mask = if (init != null) decodeImage(act, req.opt("mask"), dir, "mask.png") else null
         val denoise = when {
@@ -469,4 +521,28 @@ object ApiServer {
         while (off < n) { val r = input.read(b, off, n - off); if (r < 0) break; off += r }
         return b
     }
+}
+
+/**
+ * `/generate` 的先来先到排队（纯逻辑，便于单测）：[enqueue] 领号，[tryAcquire] 在「轮到它（队首）且没有生成在跑」时占到位置，
+ * 占到的位置一直用到 [release]（响应写完才让出，结果字段在它读完前不被下一个覆盖）；没占到就离开的用 [cancel]。
+ */
+internal class ApiFifo(private val max: Int) {
+    private val lock = Object()
+    private val wait = ArrayDeque<Long>()
+    private var next = 0L
+    private var busy = false
+    /** 领号；已在等的达到 [max] 个时返回 null */
+    fun enqueue(): Long? = synchronized(lock) { if (wait.size >= max) null else (++next).also { wait.addLast(it) } }
+    /** 排队中放弃 */
+    fun cancel(ticket: Long) { synchronized(lock) { wait.remove(ticket); lock.notifyAll() } }
+    /** 轮到 [ticket] 且 [idle]（没有生成在跑）时占到位置；用到 [release] */
+    fun tryAcquire(ticket: Long, idle: () -> Boolean): Boolean = synchronized(lock) {
+        if (wait.peekFirst() == ticket && !busy && idle()) { wait.removeFirst(); busy = true; true } else false
+    }
+    fun release() { synchronized(lock) { busy = false; lock.notifyAll() } }
+    /** 还在等的第几个（1 = 下一个就是它）；不在队列里为 0 */
+    fun position(ticket: Long): Int = synchronized(lock) { var i = 1; for (t in wait) { if (t == ticket) return i; i++ }; 0 }
+    val waiting: Int get() = synchronized(lock) { wait.size }
+    val held: Boolean get() = synchronized(lock) { busy }
 }
