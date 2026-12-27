@@ -65,7 +65,7 @@ internal fun MainActivity.refBox(): View = LinearLayout(this).apply {
         val (modeRow, _) = dropdown(tr(R.string.moss_ref_mode), REF_MODES.map { tr(modeName(it)) }, REF_MODES.indexOf(refMode()).coerceAtLeast(0), REF_MODES.map { tr(modeHint(it)) }) { i ->
             if (running) return@dropdown
             val m = REF_MODES[i]
-            if (m == "multi" && !SnapRef.has(models.root, SnapRef.Bank.MULTI) || m == "style" && !SnapRef.has(models.root, SnapRef.Bank.STYLE)) { refAskFiles(); route(); return@dropdown }
+            // switching does not nag for a download: a missing bank is shown below the bank line, and the pass reads it with the character bank
             prefs.edit().putString("ref_mode", m).apply(); Logs.add("reference mode: $m"); route() }
         add(modeRow)
     }
@@ -87,6 +87,12 @@ internal fun MainActivity.refBox(): View = LinearLayout(this).apply {
     val bank = SnapRef.bankFor(models.root, mode, items.size)
     add(note(tr(R.string.moss_ref_bank, tr(modeName(mode)), items.size, bankName(bank))))
     if (ui) {
+        // the mode needs a v4 bank that is not installed (an older single-bank conversion has only the character one): say so here
+        val needBank = if (mode == "style") SnapRef.Bank.STYLE else if (mode == "multi" && items.size > 1) SnapRef.Bank.MULTI else null
+        if (needBank != null && bank != needBank) {
+            add(note(tr(R.string.moss_ref_missing_bank, tr(modeName(mode)))))
+            add(button(tr(R.string.moss_ref_prepare)) { if (!running) refAskFiles() })
+        }
         val steps = listOf(25, 50, 75, 100, 125, 150, 175, 200).let { if (refStrength() in it) it else (it + refStrength()).sorted() }
         add(dropdown(tr(R.string.moss_ref_strength), steps.map { strengthOf(it) }, steps.indexOf(refStrength()).coerceAtLeast(0)) { if (!running) prefs.edit().putInt("ref_strength", steps[it]).apply() }.first)
     }
@@ -111,11 +117,21 @@ private fun MainActivity.refSlotMenu(it: RefItem, n: Int) {
 private fun MainActivity.mossEncoder(): List<Models.Item> =
     if (MossGen.encoderDir(models.root) != null) emptyList() else chip?.let { c -> models.missing(models.allFilesOf("moss", c).filter { it.path.startsWith("moss_bundle/vae/") }) }.orEmpty()
 
-/** the adapter is fetched the first time a reference is asked for: what it is and its size first */
+/** the adapter is fetched the first time a reference is asked for: what it is and its size first. When only an older single-bank
+ *  conversion is here, say that this one download adds the style and separate-character banks; when the source file is already on
+ *  the phone (an interrupted attempt left it), nothing is downloaded, it is converted as it is. */
 private fun MainActivity.refAskFiles() {
     val enc = ((mossEncoder().sumOf { it.size } + 999_999) / 1_000_000).toInt()
-    AlertDialog.Builder(this).setTitle(tr(R.string.moss_ref_storage)).setMessage(tr(R.string.moss_ref_about, SnapRef.MB) + "\n\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache) + if (enc > 0) "\n\n+ MOSS-Image VAE encoder: $enc MB" else "")
-        .setPositiveButton(tr(R.string.download, "${SnapRef.MB + enc} MB")) { _, _ -> refDownload() }.setNegativeButton(tr(R.string.cancel), null).show()
+    val haveSrc = File(SnapRef.dir(models.root), SnapRef.FILE).isFile
+    val upgrade = SnapRef.present(models.root)
+    val msg = when {
+        haveSrc -> tr(R.string.moss_ref_convert_note) + "\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache)
+        upgrade -> tr(R.string.moss_ref_upgrade, SnapRef.MB) + "\n" + tr(R.string.moss_ref_cache)
+        else -> tr(R.string.moss_ref_about, SnapRef.MB) + "\n\n" + tr(R.string.moss_ref_size) + "\n" + tr(R.string.moss_ref_cache)
+    } + if (enc > 0) "\n\n+ MOSS-Image VAE encoder: $enc MB" else ""
+    AlertDialog.Builder(this).setTitle(tr(R.string.moss_ref_storage)).setMessage(msg)
+        .setPositiveButton(if (haveSrc) tr(R.string.moss_ref_convert) else tr(R.string.download, "${SnapRef.MB + enc} MB")) { _, _ -> refDownload() }
+        .setNegativeButton(tr(R.string.cancel), null).show()
 }
 
 /** the adapter from its makers' repository, checked and turned into the engine's files; Pause and Cancel as for a LoRA ([DlCtl]) */
@@ -141,6 +157,7 @@ internal fun MainActivity.refDownload() {
             LoraImport.progress = { p -> status(tr(R.string.moss_ref_converting, (p * 100).toInt())) }
             LoraImport.convertSnapRef(src, dir); src.delete()
             Logs.add("snapref: files ready · ${(System.currentTimeMillis() - t0) / 1000.0}s"); status(tr(R.string.moss_ref_ready))
+            runOnUiThread { if (!running) route() }       // the mode picked before the download now has its bank
         } catch (e: Throwable) {
             val note = DlCtl.takeNote()
             if (note == null) Logs.add("snapref: ${e.message}")

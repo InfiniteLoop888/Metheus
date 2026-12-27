@@ -536,7 +536,11 @@
     <string name="moss_ref_no_room">"参考所需存储空间不足：需要 %1$s，剩余 %2$s"</string>
     <string name="moss_ref_add_more">"+ 添加参考图（%1$d/%2$d）"</string>
     <string name="moss_ref_prepare">"重新准备参考文件（v4，支持多张参考）"</string>
-    <string name="moss_ref_need_files">"参考文件尚未安装，或仍是旧版单图文件：请点参考框里的“重新准备参考文件”。"</string>
+    <string name="moss_ref_need_files">"参考文件尚未安装：请点参考框里的“重新准备参考文件”。"</string>
+    <string name="moss_ref_missing_bank">"当前只有「同一角色」权重：%1$s 会按同一角色读取。需要准备 v4 三套权重才能按此模式读取。"</string>
+    <string name="moss_ref_upgrade">"当前参考文件是旧版转换结果，只有「同一角色」权重。\n\n「分别角色」和「只参考画风」需要 v4 的三套权重：重新下载一次 SnapRef 源文件（%1$d MB）并转换（约 1.8 GB）。一次完成三个模式都能直接切换，以后不用再下载；转换成功前现有文件会保留。"</string>
+    <string name="moss_ref_convert">"直接转换"</string>
+    <string name="moss_ref_convert_note">"SnapRef 源文件已在手机上，不用重新下载，直接转换为三套权重（约 1.8 GB）。"</string>
     <string name="moss_ref_mode">"参考模式"</string>
     <string name="moss_ref_mode_char">"同一角色（多视角）"</string>
     <string name="moss_ref_mode_multi">"分别角色（多人）"</string>
