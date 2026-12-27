@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- **修复「文件在但报手机上还没有模型」**：只备份 `files/`（模型文件与 manifest.json）再拷入新装 App，记录保留哪些模型包的 `packs` 在应用内部 SharedPreferences（`kroma.xml`）里、不在 `files/` 中，导致下载页能识别文件但生成被 `hasAnyModel()` 拦下。现启动时若用户尚未选包，就把盘上文件齐全（含共享 base，大小与清单一致）的包自动记回 `chosen`（`Models.adoptOnDisk`）；已选过包的不动，权重格式/版本非默认的仍走模型页手动选择。
+
 - **8081 接口支持多请求排队**：同时到达的 `/generate` 不再直接回 `busy: another generation is running`，改为先来先到排队（最多 16 个等待），一次只画一张、界面正在画也等它画完；排队期间每秒发 `progress` 心跳（`"queued":true,"queue_position":N`，字段与正式进度同形，旧客户端可忽略），开画后照常。每个请求的起始图/参考图/蒙版改写进 `cache/api_media/q…` 各自目录、请求结束删除，排队请求互不覆盖；响应字段先快照再编码，避免相邻任务串结果。修复小手机正文生图一轮多图并发提交时除第一张外全部失败的问题；`docs/API.md` 并发/排错章节已更新。
   - 排队加固：客户端在发响应头前断开时清掉 `active`（否则后续请求会一直等）；排队等待设 30 分钟上限；空闲判定每次读当前界面实例；排队期间释放请求体；超时断开的媒体目录在生成收尾时删除；`reference_masks` 的空项（null/空串）回退 `reference_mask`。
   - 生成失败（参考图读取失败、空间不足、被停止等）的原因写进 error 事件的 `message`，不再一律 `generation failed`。

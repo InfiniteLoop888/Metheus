@@ -181,6 +181,22 @@ class Models(private val ctx: Context) {
     /** Present with the right size (the hash was checked when it was renamed into place). */
     fun missing(items: List<Item>) = items.filter { File(root, it.path).length() != it.size }
 
+    /** The offered packs whose files are all on the phone (with the base), whatever [chosen] says. */
+    private fun complete(chip: Chip): List<Pack> {
+        if (manifest() == null || missing(baseFiles(chip)).isNotEmpty()) return emptyList()
+        return offered().filter { p -> filesOf(p.id, chip).filter { f -> !f.extra }.let { f -> f.isNotEmpty() && missing(f).isEmpty() } }
+    }
+
+    /** A fresh install whose files/ folder was filled from a backup has the model files but not the prefs that say which packs
+     *  were kept ("packs" is in the app's internal shared_prefs, not in files/): keep the complete ones again. The restored files
+     *  must match the manifest for the default weight format and version; anything else is left to the model page. */
+    fun adoptOnDisk(chip: Chip): List<String> {
+        if (chosen.isNotEmpty()) return emptyList()
+        val r = complete(chip).map { it.id }
+        if (r.isNotEmpty()) { chosen = r.toSet(); Logs.add("models: adopted from disk: ${r.joinToString()}") }
+        return r
+    }
+
     /** The chosen packs that are completely on the phone (with the base). */
     fun installed(chip: Chip): List<Pack> {
         if (manifest() == null) { Logs.add("models: manifest.json missing/unreadable at $root"); return emptyList() }

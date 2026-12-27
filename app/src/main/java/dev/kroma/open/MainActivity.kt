@@ -501,6 +501,9 @@ open class MainActivity : Activity() {
         models = runCatching { Models(this) }.getOrElse { e ->
             Logs.add("models: ${e.message}")
             setContentView(TextView(this).apply { text = tr(R.string.storage_unavailable); setPadding(48, 160, 48, 48); textSize = 16f }); return }
+        // files/ 从备份恢复进新装 App：模型文件在，但记录「保留哪些包」的 prefs 在应用内部目录里、不在 files/ 里，生成会报没模型。
+        // 启动时把盘上文件齐全的包重新记回 chosen（只认当前默认格式/版本对得上的包）；用户已经选过包时不动
+        runCatching { Chip.detect()?.let { models.adoptOnDisk(it) } }.onFailure { Logs.add("models: adopt failed: ${it.message}") }
         Logs.add("启动：基础初始化 ${android.os.SystemClock.uptimeMillis() - t0} ms")
         LoraBrowse.apiKey = prefs.getString("civitai_key", null)
         // debug builds only: a files/no_filter marker turns the prompt and picture checks off
