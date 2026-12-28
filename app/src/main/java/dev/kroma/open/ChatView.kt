@@ -229,6 +229,8 @@ internal fun MainActivity.chatDialog() {
 
     /** 发出一次对话请求并追加回复（发送按钮与「重新生成」共用） */
     fun fire(myConv: ChatStore.Conv, text: String, imgs: List<String>, history: List<ChatEngine.Round>) {
+        if (imgs.isNotEmpty() && ChatStore.cloudModel(act).contains("deepseek", true) && ChatStore.vision(act))
+            Toast.makeText(act, "注意：DeepSeek 官方模型不支持图片输入，图片会被忽略；换 GLM-4V / qwen-vl 等视觉模型", Toast.LENGTH_LONG).show()
         sending = true
         sendSeg.isEnabled = false; sendSeg.isClickable = false; sendSeg.setTextColor(MUTED); sendSeg.alpha = 0.5f
         rebuild()
@@ -242,7 +244,7 @@ internal fun MainActivity.chatDialog() {
             var input = text
             if (useWeb && input.isNotEmpty()) {
                 runOnUiThread { if (conv === myConv) statusLine.text = "正在联网搜索…" }
-                ChatEngine.webSearch(input, Logs::add)?.let { res ->
+                ChatEngine.webSearch(input, ChatStore.searchSource(act), ChatStore.searchKey(act), ChatStore.searchUrl(act), Logs::add)?.let { res ->
                     input = input + "\n\n[以下是刚联网搜索到的资料，供参考、可能过时；引用时请注明来源链接]\n" + res
                 } ?: runOnUiThread {
                     if (conv === myConv) Toast.makeText(act, "联网搜索失败，按无搜索继续", Toast.LENGTH_SHORT).show()
@@ -547,7 +549,12 @@ internal fun MainActivity.chatDialog() {
 
     // ── 图片来源 ──
     fun addImageFile(path: String) {
-        val bmp = BitmapFactory.decodeFile(path) ?: return
+        val bmp = BitmapFactory.decodeFile(path) ?: runCatching {
+            val src = android.graphics.ImageDecoder.createSource(File(path))
+            android.graphics.ImageDecoder.decodeBitmap(src) { d, info, _ ->
+                val s = maxOf(1, maxOf(info.size.width, info.size.height) / 2048)
+                if (s > 1) d.setTargetSampleSize(s) }
+        }.getOrNull() ?: run { Toast.makeText(this, "这张图片无法读取（可能已损坏）", Toast.LENGTH_LONG).show(); return }
         pendingImages.add(ChatStore.addImage(this, conv.id, bmp)); refreshAttach()
     }
     pickChatImage = {
@@ -561,8 +568,15 @@ internal fun MainActivity.chatDialog() {
                     // 相册选图：回调挂在 MainActivity 上，由 onActivityResult 触发
                     onChatImagePicked = { uri -> runCatching {
                         val bmp = BitmapFactory.decodeStream(contentResolver.openInputStream(uri))
+                            ?: run { // HEIF/超大图等 BitmapFactory 拒收的：ImageDecoder 采样重试
+                                val src = android.graphics.ImageDecoder.createSource(contentResolver, uri)
+                                android.graphics.ImageDecoder.decodeBitmap(src) { d, info, _ ->
+                                    val s = maxOf(1, maxOf(info.size.width, info.size.height) / 2048)
+                                    if (s > 1) d.setTargetSampleSize(s) }
+                            }
                         if (bmp != null) { pendingImages.add(ChatStore.addImage(this, conv.id, bmp)); refreshAttach() }
-                    } }
+                        else Toast.makeText(this, "这张图片无法读取（格式或尺寸不受支持）", Toast.LENGTH_LONG).show()
+                    }.onFailure { Toast.makeText(this, "读取图片失败：${it.message}", Toast.LENGTH_LONG).show() } }
                     startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), MainActivity.PICK_CHAT_IMG)
                 }
             }
@@ -854,6 +868,18 @@ internal fun MainActivity.chatConfigDialog(after: () -> Unit) {
         },
         "API 组合方案（${ChatStore.profiles(this).size} 套，地址+Key+模型一键切换）" to {
             chatProfilesDialog { refresh() }
+        },
+        "联网搜索（当前 ${when (ChatStore.searchSource(this)) { 1 -> "DeepSeek 联网"; 2 -> "关闭"; else -> "必应（国内直连）" }}）" to {
+            val v0 = ChatStore.searchSource(this)
+            val names = listOf("必应（国内直连，无 Key）", "DeepSeek 官方联网（需 Key）", "关闭")
+            AlertDialog.Builder(this).setTitle("联网搜索源").setSingleChoiceItems(names.toTypedArray(), v0) { d, i ->
+                ChatStore.setSearchSource(this, i); d.dismiss()
+                if (i == 1) chatTextForm("DeepSeek API Key（联网搜索用）", ChatStore.searchKey(this)) { k ->
+                    p.edit().putString("chat_search_key", k.trim()).apply()
+                    chatTextForm("联网端点（Anthropic 兼容，不含 /messages）", ChatStore.searchUrl(this)) { u ->
+                        p.edit().putString("chat_search_url", u.trim().trimEnd('/')).apply(); refresh() }
+                } else refresh()
+            }.setNegativeButton(tr(R.string.cancel), null).show()
         },
         "流式输出（当前 ${if (ChatStore.stream(this)) "开" else "关"}）" to {
             val v = ChatStore.stream(this)

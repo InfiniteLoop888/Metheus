@@ -226,6 +226,11 @@ object ChatStore {
     fun vision(ctx: Context): Boolean = p(ctx).getBoolean("chat_vision", false)
     fun stream(ctx: Context): Boolean = p(ctx).getBoolean("chat_stream", false)
     fun webSearch(ctx: Context): Boolean = p(ctx).getBoolean("chat_web", false)   // 发送时自动联网搜索（hex.38）
+    /** 搜索源：0=必应（国内直连，无 key）1=DeepSeek 官方联网（Anthropic 兼容 web_search 服务端工具）2=关闭 */
+    fun searchSource(ctx: Context): Int = p(ctx).getInt("chat_search_src", 0)
+    fun setSearchSource(ctx: Context, v: Int) = p(ctx).edit().putInt("chat_search_src", v).apply()
+    fun searchKey(ctx: Context): String = p(ctx).getString("chat_search_key", "") ?: ""
+    fun searchUrl(ctx: Context): String = (p(ctx).getString("chat_search_url", "https://api.deepseek.com/anthropic/v1") ?: "https://api.deepseek.com/anthropic/v1").trim().trimEnd('/').ifEmpty { "https://api.deepseek.com/anthropic/v1" }
     fun keepConvs(ctx: Context): Int = p(ctx).getInt("chat_keep_convs", 5)
 }
 
@@ -439,44 +444,79 @@ object ChatEngine {
      * 联网搜索：DuckDuckGo Lite 的 HTML 结果页（无 SDK、无 key），正则解析标题/链接/摘要，取前 5 条。
      * 链接多为 /l/?uddg=<URL 编码> 的跳转包壳，解出真实地址。失败返回 null（调用方按无搜索继续）。
      */
-    fun webSearch(query: String, log: (String) -> Unit): String? = runCatching {
+    /** 抓取入口：source 由调用方传入（0=必应 RSS，1=DeepSeek 服务端联网） */
+    fun webSearch(query: String, source: Int, key: String, baseUrl: String, log: (String) -> Unit): String? = when (source) {
+        1 -> webSearchDeepSeek(query, key, baseUrl, log)
+        else -> webSearchBing(query, log)
+    }
+
+    /** DeepSeek 官方联网（与 DSH 同款）：Anthropic 兼容端点 + web_search_20250305 服务端工具，云端完成搜索 */
+    private fun webSearchDeepSeek(query: String, key: String, baseUrl: String, log: (String) -> Unit): String? = runCatching {
+        require(key.isNotEmpty()) { "未设置搜索 API Key" }
+        val body = org.json.JSONObject()
+            .put("model", "deepseek-chat")
+            .put("max_tokens", 1024)
+            .put("messages", org.json.JSONArray().put(org.json.JSONObject()
+                .put("role", "user")
+                .put("content", org.json.JSONArray().put(org.json.JSONObject()
+                    .put("type", "text")
+                    .put("text", "Perform a web search for the query: " + query.take(400))))))
+            .put("tools", org.json.JSONArray().put(org.json.JSONObject()
+                .put("type", "web_search_20250305").put("name", "web_search").put("max_uses", 5)))
+            .put("thinking", org.json.JSONObject().put("type", "disabled"))
+        val c = (java.net.URL("$baseUrl/messages").openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "POST"; connectTimeout = 15000; readTimeout = 45000; doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("x-api-key", key)
+            setRequestProperty("anthropic-version", "2023-06-01")
+        }
+        java.io.OutputStreamWriter(c.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+        val code = c.responseCode
+        val txt = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText().orEmpty()
+        if (code !in 200..299) throw java.io.IOException("HTTP $code: ${txt.take(200)}")
+        val r = org.json.JSONObject(txt)
+        val blocks = r.optJSONArray("content") ?: org.json.JSONArray()
+        val out = ArrayList<String>(); var n = 0
+        fun strip(s: String) = s.replace(Regex("\\s+"), " ").trim()
+        for (i in 0 until blocks.length()) { val b = blocks.optJSONObject(i) ?: continue
+            if (b.optString("type") == "web_search_tool_result") { val arr = b.optJSONArray("content")
+                if (arr != null) for (j in 0 until arr.length()) { val it2 = arr.optJSONObject(j) ?: continue
+                    val t = strip(it2.optString("title")); val u = it2.optString("url")
+                    if (t.isNotEmpty() && u.startsWith("http") && n < 8) { n++; out.add("$n. $t\n   $u") } }
+                else { val u = b.optString("url"); if (u.startsWith("http") && n < 8) { n++; out.add("$n. ${strip(b.optString("title"))}\n   $u") } } }
+            if (b.optString("type") == "text") { val cites = b.optJSONArray("citations")
+                if (cites != null) for (j in 0 until cites.length()) { val ct = strip(cites.optString(j))
+                    if (ct.length > 40 && n < 12) { n++; out.add("$n. 来源摘录：${ct.take(240)}") } } } }
+        if (out.isEmpty()) throw java.io.IOException("服务端未返回搜索结果块")
+        out.joinToString("\n")
+    }.onFailure { log("web search(deepseek): ${it.message}") }.getOrNull()
+
+    /** 必应中国 RSS：国内直连、无 key、结构化（hex.43） */
+    private fun webSearchBing(query: String, log: (String) -> Unit): String? = runCatching {
         val q = java.net.URLEncoder.encode(query.take(200), "UTF-8")
-        val c = (java.net.URL("https://lite.duckduckgo.com/lite/?q=$q").openConnection() as java.net.HttpURLConnection).apply {
+        val c = (java.net.URL("https://cn.bing.com/search?q=$q&format=rss").openConnection() as java.net.HttpURLConnection).apply {
             requestMethod = "GET"; connectTimeout = 12000; readTimeout = 20000
             setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36")
-            setRequestProperty("Accept", "text/html,application/xhtml+xml")
-            setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
         }
         val code = c.responseCode
-        val html = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText().orEmpty()
+        val xml = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText().orEmpty()
         if (code !in 200..299) throw java.io.IOException("HTTP $code")
-        fun strip(s: String) = Regex("<[^>]*>").replace(s, "")
-            .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-            .replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'").replace("&nbsp;", " ").trim()
-        val hrefRe = Regex("href=[\"']([^\"']+)[\"']")
-        val links = Regex("<a\\b[^>]*class=['\"]result-link['\"][^>]*>(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
-            .findAll(html).toList()
-        val snips = Regex("<td[^>]*class=['\"]result-snippet['\"][^>]*>(.*?)</td>", RegexOption.DOT_MATCHES_ALL)
-            .findAll(html).map { strip(it.groupValues[1]) }.toList()
+        fun strip(s: String) = s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
+            .replace("<[^>]*>".toRegex(), "").replace(Regex("\\s+"), " ").trim()
+        val items = Regex("<item>(.*?)</item>", RegexOption.DOT_MATCHES_ALL).findAll(xml).toList()
         val out = ArrayList<String>()
-        for ((i, m) in links.withIndex()) {
-            if (out.size >= 5) break
-            val href = hrefRe.find(m.value)?.groupValues?.get(1) ?: continue
-            var url = href
-            Regex("[?&]uddg=([^&]+)").find(href)?.groupValues?.get(1)?.let { uddg ->
-                url = java.net.URLDecoder.decode(uddg, "UTF-8")
-            } ?: run {
-                if (url.startsWith("//")) url = "https:$url"
-                else if (url.startsWith("/")) url = "https://duckduckgo.com$url"
-            }
-            val title = strip(m.groupValues[1])
-            if (title.isEmpty() || !url.startsWith("http")) continue
-            val sn = snips.getOrNull(i)?.take(280).orEmpty()
-            out.add("${out.size + 1}. $title\n   $url" + (if (sn.isNotEmpty()) "\n   $sn" else ""))
+        for ((i, it) in items.withIndex()) {
+            if (out.size >= 6) break
+            val t = strip(Regex("<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL).find(it.value)?.groupValues?.get(1) ?: "")
+            val u = Regex("<link>(.*?)</link>", RegexOption.DOT_MATCHES_ALL).find(it.value)?.groupValues?.get(1)?.trim() ?: ""
+            val d = strip(Regex("<description>(.*?)</description>", RegexOption.DOT_MATCHES_ALL).find(it.value)?.groupValues?.get(1) ?: "").take(240)
+            if (t.isEmpty() || !u.startsWith("http")) continue
+            out.add("${out.size + 1}. $t\n   $u" + (if (d.isNotEmpty()) "\n   $d" else ""))
         }
         if (out.isEmpty()) throw java.io.IOException("没有解析到结果")
         out.joinToString("\n")
-    }.onFailure { log("web search: ${it.message}") }.getOrNull()
+    }.onFailure { log("web search(bing): ${it.message}") }.getOrNull()
 
     /** 拉取模型列表：GET {base}/models（OpenAI 兼容；有的中转站用 data[].id，有的用 models[]） */
     fun fetchModels(ctx: Context, log: (String) -> Unit): List<String>? {
